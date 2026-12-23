@@ -1,0 +1,5 @@
+libkrun (1.19.4-1) unstable; urgency=medium
+
+  * Initial Package (Closes: #1142384)
+
+ -- Ben Westover <bjw@debian.org>  Thu, 06 Aug 2026 17:36:16 -0400

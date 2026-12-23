@@ -1,0 +1,45 @@
+Description: Update from rand 0.9 to 0.10
+Author: Ben Westover <bjw@debian.org>
+Forwarded: https://github.com/libkrun/libkrun/pull/791
+Applied-Upstream: 8a0dc11a32ba3b52e4c321decd0e8a042d45d24b
+Last-Update: 2026-07-18
+
+--- a/src/devices/src/virtio/rng/device.rs
++++ b/src/devices/src/virtio/rng/device.rs
+@@ -1,4 +1,4 @@
+-use rand::{rngs::OsRng, TryRngCore};
++use rand::{rngs::SysRng, TryRng};
+ use utils::eventfd::EventFd;
+ use vm_memory::{Bytes, GuestMemoryMmap};
+ 
+@@ -60,7 +60,7 @@
+             let mut written = 0;
+             for desc in head.into_iter() {
+                 let mut rand_bytes = vec![0u8; desc.len as usize];
+-                if let Err(e) = OsRng.try_fill_bytes(&mut rand_bytes) {
++                if let Err(e) = SysRng.try_fill_bytes(&mut rand_bytes) {
+                     error!("Failed to fill buffer with random data: {e:?}");
+                     queues[REQ_INDEX].queue.go_to_previous_position();
+                     break;
+--- a/src/devices/Cargo.toml
++++ b/src/devices/Cargo.toml
+@@ -30,7 +30,7 @@
+ log = "0.4.0"
+ nix = { version = "0.30.1", features = ["ioctl", "net", "poll", "socket", "fs"] }
+ pw = { package = "pipewire", version = "0.9.2", optional = true }
+-rand = "0.9.2"
++rand = "0.10"
+ thiserror = { version = "2.0", optional = true }
+ virtio-bindings = "0.2.0"
+ vm-memory = { version = "=0.17.1", features = ["backend-mmap"] }
+--- a/src/devices/src/virtio/vsock/muxer_thread.rs
++++ b/src/devices/src/virtio/vsock/muxer_thread.rs
+@@ -14,7 +14,7 @@
+ use crate::virtio::vsock::unix::{UnixAcceptorProxy, UnixProxy};
+ use crate::virtio::InterruptTransport;
+ use crossbeam_channel::Sender;
+-use rand::{rng, rngs::ThreadRng, Rng};
++use rand::{rng, rngs::ThreadRng, RngExt};
+ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+ use vm_memory::GuestMemoryMmap;
+ 
