@@ -1,0 +1,38 @@
+From: Faidon Liambotis <paravoid@debian.org>
+Date: Nov, 20 2026 23:52:02 +0200
+Subject: Fix test suite to work when run from /tmp
+
+Under autopkgtests, we run the testsuite under $AUTOPKGTEST_TMP, which is often
+on /tmp, a tmpfs mounted with nodev. This breaks the test suite in a few ways,
+in both rootless and rootful configurations.
+
+--- a/tests/test_mounts.py
++++ b/tests/test_mounts.py
+@@ -199,6 +199,9 @@ def test_mount_tmpfs_symlink_mode():
+     conf = base_config()
+     conf['process']['args'] = ['/init', 'mode', '/test-tmpfs']
+     add_all_namespaces(conf)
++    # If the tests run under /tmp, the symlink target inside the rootfs is
++    # also under /tmp.  Do not hide its prepared mode with the default tmpfs.
++    conf['mounts'] = [m for m in conf['mounts'] if m['destination'] != '/tmp']
+     conf['mounts'].append({"destination": "/test-tmpfs", "type": "tmpfs", "source": "tmpfs", "options": ["ro"]})
+     try:
+         out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare_rootfs)
+@@ -318,6 +321,8 @@ def test_ro_cgroup():
+                             ]
+                         })
+ 
++                    # Keep /dev on tmpfs so device nodes work even on a nodev rootfs
++                    mounts.extend(m for m in conf['mounts'] if m['destination'] == '/dev')
+                     conf['mounts'] = mounts
+                     out, _ = run_and_get_output(conf, hide_stderr=True)
+                     for i in reversed(out.split("\n")):
+@@ -790,6 +795,8 @@ def test_cgroup_mount_without_netns():
+             }
+         ]
+ 
++        # Keep /dev on tmpfs so device nodes work even on a nodev rootfs
++        mounts.extend(m for m in conf['mounts'] if m['destination'] == '/dev')
+         conf['mounts'] = mounts
+ 
+         out, _ = run_and_get_output(conf)

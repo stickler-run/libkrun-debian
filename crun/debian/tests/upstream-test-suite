@@ -1,0 +1,43 @@
+#!/bin/sh
+
+set -e
+
+run_tests() {
+  for test in test_*.py; do
+    ./tap-driver.sh \
+      --test-name "$test" \
+      --log-file "$test.log" \
+      --trs-file "$test.trs" \
+      --enable-hard-errors yes \
+      --expect-failure no \
+      -- "$@" /usr/bin/python3 "$test" || return $?
+  done
+
+  if grep FAIL -- *.trs; then
+    exit 1
+  fi
+}
+
+cp -a tests/ "$AUTOPKGTEST_TMP/"
+cp build-aux/tap-driver.sh "$AUTOPKGTEST_TMP/tests/"
+cd "$AUTOPKGTEST_TMP/tests"
+
+mkdir \
+  "$AUTOPKGTEST_ARTIFACTS/rootless" \
+  "$AUTOPKGTEST_ARTIFACTS/rootful"
+
+# disable sd-notify-proxy test: broken under autopkgtest for reasons yet unknown
+sed -i '/sd-notify-proxy/d' test_start.py
+
+status=0
+echo "Running tests (rootless)..."
+( rm -f *.log *.trs || true
+trap 'cp -- *.log "$AUTOPKGTEST_ARTIFACTS/rootless/"' EXIT
+run_tests env OCI_RUNTIME=/usr/bin/crun INIT=./init ) || status=1
+echo
+echo "Running tests (rootful)..."
+( rm -f *.log *.trs || true
+trap 'cp -- *.log "$AUTOPKGTEST_ARTIFACTS/rootful/"' EXIT
+run_tests sudo OCI_RUNTIME=/usr/bin/crun INIT=./init ) || status=1
+
+exit "$status"

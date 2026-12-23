@@ -1,0 +1,39 @@
+Source: crun
+Section: admin
+Standards-Version: 4.7.4
+Maintainer: Faidon Liambotis <paravoid@debian.org>
+Uploaders:
+ Reinhard Tartler <siretart@tauware.de>,
+Build-Depends:
+ automake,
+ debhelper-compat (= 13),
+ go-md2man,
+ gperf,
+ libcap-dev,
+ libcriu-dev [amd64 arm64 ppc64el s390x],
+ libjson-c-dev,
+ libseccomp-dev,
+ libsystemd-dev,
+ libwasmedge-dev [amd64 arm64],
+ pkgconf,
+ python3,
+Homepage: https://github.com/containers/crun
+Vcs-Git: https://salsa.debian.org/debian/crun.git
+Vcs-Browser: https://salsa.debian.org/debian/crun
+
+Package: crun
+Architecture: any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ libcriu2 [amd64 arm64 ppc64el s390x],
+Suggests:
+ libwasmedge0 [amd64 arm64],
+Description: lightweight OCI runtime for running containers
+ crun is a command line program for running Linux containers that follow the
+ Open Container Initiative (OCI) format. It is alternative to runc, but fully
+ written in C, and focused on being fast and low-memory.
+ .
+ As an OCI runtime, crun is low-level and primarily intended to be used through
+ a container engine, such as podman, docker, and containerd.
