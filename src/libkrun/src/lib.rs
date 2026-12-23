@@ -2,6 +2,8 @@
 extern crate log;
 
 use crossbeam_channel::unbounded;
+#[cfg(not(feature = "tee"))]
+use devices::virtio::balloon::FreePageReportingMode;
 #[cfg(feature = "blk")]
 use devices::virtio::block::{ImageType, SyncMode};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -28,8 +30,10 @@ use std::env;
 use std::ffi::CString;
 use std::ffi::{c_void, CStr};
 use std::fs::File;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use std::io::Error;
 use std::io::IsTerminal;
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, target_arch = "x86_64", not(feature = "tee")))]
 use std::os::fd::AsRawFd;
 use std::os::fd::{BorrowedFd, FromRawFd, RawFd};
 use std::path::PathBuf;
@@ -184,6 +188,7 @@ struct ContextConfig {
     shutdown_efd: Option<EventFd>,
     gpu_virgl_flags: Option<u32>,
     gpu_shm_size: Option<usize>,
+    render_server_fd: Option<RawFd>,
     enable_snd: bool,
     console_output: Option<PathBuf>,
     vmm_uid: Option<libc::uid_t>,
@@ -542,16 +547,9 @@ pub unsafe extern "C" fn krun_init_log(target: RawFd, level: u32, style: u32, op
 
 #[no_mangle]
 pub extern "C" fn krun_create_ctx() -> i32 {
-    let shutdown_efd = if cfg!(target_arch = "aarch64") && cfg!(target_os = "macos") {
-        Some(EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap())
-    } else {
-        None
-    };
-
     let ctx_cfg = {
         ContextConfig {
             krunfw: KrunfwBindings::new(),
-            shutdown_efd,
             ..Default::default()
         }
     };
@@ -1579,6 +1577,24 @@ pub unsafe extern "C" fn krun_set_gpu_options2(
     KRUN_SUCCESS
 }
 
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+pub unsafe extern "C" fn krun_set_gpu_render_server_fd(ctx_id: u32, render_server_fd: i32) -> i32 {
+    if render_server_fd < 0 {
+        return -libc::EINVAL;
+    }
+
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => {
+            let cfg = ctx_cfg.get_mut();
+            cfg.render_server_fd = Some(render_server_fd);
+        }
+        Entry::Vacant(_) => return -libc::ENOENT,
+    }
+
+    KRUN_SUCCESS
+}
+
 #[cfg(not(feature = "gpu"))]
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
@@ -1870,18 +1886,40 @@ pub unsafe extern "C" fn krun_set_snd_device(ctx_id: u32, enable: bool) -> i32 {
 
 #[allow(unused_assignments)]
 #[no_mangle]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn duplicate_eventfd(efd: &EventFd) -> Result<RawFd, i32> {
+    let fd = unsafe { libc::dup(efd.get_write_fd()) };
+    if fd < 0 {
+        Err(-Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+    } else {
+        Ok(fd)
+    }
+}
+
+#[no_mangle]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub extern "C" fn krun_get_shutdown_eventfd(ctx_id: u32) -> i32 {
     match CTX_MAP.lock().unwrap().entry(ctx_id) {
         Entry::Occupied(mut ctx_cfg) => {
             let cfg = ctx_cfg.get_mut();
+
             if let Some(efd) = cfg.shutdown_efd.as_ref() {
-                #[cfg(target_os = "macos")]
-                return efd.get_write_fd();
-                #[cfg(target_os = "linux")]
-                return efd.as_raw_fd();
-            } else {
-                -libc::EINVAL
+                return match duplicate_eventfd(efd) {
+                    Ok(fd) => fd,
+                    Err(err) => err,
+                };
             }
+
+            let efd = match EventFd::new(utils::eventfd::EFD_NONBLOCK) {
+                Ok(efd) => efd,
+                Err(err) => return -err.raw_os_error().unwrap_or(libc::EIO),
+            };
+            let fd = match duplicate_eventfd(&efd) {
+                Ok(fd) => fd,
+                Err(err) => return err,
+            };
+            cfg.shutdown_efd = Some(efd);
+            fd
         }
         Entry::Vacant(_) => -libc::ENOENT,
     }
@@ -1924,6 +1962,19 @@ pub unsafe extern "C" fn krun_set_nested_virt(ctx_id: u32, enabled: bool) -> i32
 
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
+pub unsafe extern "C" fn krun_set_reset_exit_code(ctx_id: u32, code: u8) -> i32 {
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => {
+            let cfg = ctx_cfg.get_mut();
+            cfg.vmr.reset_exit_code = Some(code);
+            KRUN_SUCCESS
+        }
+        Entry::Vacant(_) => -libc::ENOENT,
+    }
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
 pub unsafe extern "C" fn krun_check_nested_virt() -> i32 {
     #[cfg(target_os = "macos")]
     match hvf::check_nested_virt() {
@@ -1951,6 +2002,34 @@ pub unsafe extern "C" fn krun_check_nested_virt() -> i32 {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     -libc::EOPNOTSUPP
+}
+
+#[cfg(not(feature = "tee"))]
+const KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT: u32 = 0;
+#[cfg(not(feature = "tee"))]
+const KRUN_FREE_PAGE_REPORTING_MODE_REPLACE: u32 = 1;
+
+#[cfg(not(feature = "tee"))]
+#[no_mangle]
+pub extern "C" fn krun_set_balloon_free_page_reporting_mode(ctx_id: u32, mode: u32) -> i32 {
+    let mode = match mode {
+        KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT => FreePageReportingMode::Default,
+        KRUN_FREE_PAGE_REPORTING_MODE_REPLACE => FreePageReportingMode::Replace,
+        _ => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => {
+            ctx_cfg.get_mut().vmr.balloon_free_page_reporting_mode = mode;
+            KRUN_SUCCESS
+        }
+        Entry::Vacant(_) => -libc::ENOENT,
+    }
+}
+
+#[cfg(feature = "tee")]
+#[no_mangle]
+pub extern "C" fn krun_set_balloon_free_page_reporting_mode(_ctx_id: u32, _mode: u32) -> i32 {
+    -libc::ENOTSUP
 }
 
 const KRUN_FEATURE_NET: u64 = 0;
@@ -2982,6 +3061,9 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
     if let Some(shm_size) = ctx_cfg.gpu_shm_size {
         ctx_cfg.vmr.set_gpu_shm_size(shm_size);
     }
+    if let Some(render_server_fd) = ctx_cfg.render_server_fd {
+        ctx_cfg.vmr.set_gpu_render_server_fd(render_server_fd);
+    }
 
     #[cfg(feature = "snd")]
     ctx_cfg.vmr.set_snd_device(ctx_cfg.enable_snd);
@@ -3019,10 +3101,9 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
         }
     };
 
+    // On macOS, devices change the guest's memory map through the worker.
     #[cfg(target_os = "macos")]
-    if ctx_cfg.gpu_virgl_flags.is_some() {
-        vmm::worker::start_worker_thread(_vmm.clone(), _receiver).unwrap();
-    }
+    vmm::worker::start_worker_thread(_vmm.clone(), _receiver).unwrap();
 
     #[cfg(target_arch = "x86_64")]
     if ctx_cfg.vmr.split_irqchip {
@@ -3085,7 +3166,82 @@ mod test_disable_implicit_init {
             "root virtiofs should not inject init.krun after krun_disable_implicit_init()"
         );
         drop(ctx_map);
+        assert_eq!(krun_free_ctx(ctx), KRUN_SUCCESS);
+    }
+}
 
+#[cfg(all(test, not(feature = "tee")))]
+mod test_balloon_free_page_reporting_mode {
+    use super::*;
+
+    fn mode(ctx: u32) -> FreePageReportingMode {
+        CTX_MAP
+            .lock()
+            .unwrap()
+            .get(&ctx)
+            .unwrap()
+            .vmr
+            .balloon_free_page_reporting_mode
+    }
+
+    #[test]
+    fn test_set_balloon_free_page_reporting_mode() {
+        let ctx = krun_create_ctx() as u32;
+        assert_eq!(mode(ctx), FreePageReportingMode::Default);
+
+        assert_eq!(
+            krun_set_balloon_free_page_reporting_mode(ctx, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE),
+            KRUN_SUCCESS
+        );
+        assert_eq!(mode(ctx), FreePageReportingMode::Replace);
+
+        assert_eq!(
+            krun_set_balloon_free_page_reporting_mode(ctx, 2),
+            -libc::EINVAL
+        );
+        assert_eq!(mode(ctx), FreePageReportingMode::Replace);
+
+        assert_eq!(
+            krun_set_balloon_free_page_reporting_mode(ctx, KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT),
+            KRUN_SUCCESS
+        );
+        assert_eq!(mode(ctx), FreePageReportingMode::Default);
+
+        assert_eq!(krun_free_ctx(ctx), KRUN_SUCCESS);
+        assert_eq!(
+            krun_set_balloon_free_page_reporting_mode(ctx, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE),
+            -libc::ENOENT
+        );
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+mod test_shutdown_eventfd {
+    use super::*;
+
+    #[test]
+    fn test_shutdown_eventfd_is_opt_in() {
+        let ctx = krun_create_ctx() as u32;
+
+        assert!(CTX_MAP
+            .lock()
+            .unwrap()
+            .get(&ctx)
+            .unwrap()
+            .shutdown_efd
+            .is_none());
+
+        let fd = krun_get_shutdown_eventfd(ctx);
+        assert!(fd >= 0);
+        assert!(CTX_MAP
+            .lock()
+            .unwrap()
+            .get(&ctx)
+            .unwrap()
+            .shutdown_efd
+            .is_some());
+
+        assert_eq!(unsafe { libc::close(fd) }, 0);
         assert_eq!(krun_free_ctx(ctx), KRUN_SUCCESS);
     }
 }

@@ -12,8 +12,11 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
-use std::os::fd::AsRawFd;
-use std::os::fd::{BorrowedFd, FromRawFd};
+#[cfg(target_os = "macos")]
+use std::ops::Range;
+#[cfg(feature = "gpu")]
+use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
@@ -45,6 +48,8 @@ use devices::legacy::{IoApic, IrqChipT};
 use devices::legacy::{IrqChip, IrqChipDevice};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use devices::legacy::{KvmGicV2, KvmGicV3};
+#[cfg(not(feature = "tee"))]
+use devices::virtio::balloon::FreePageReportingMode;
 use devices::virtio::{port_io, MmioTransport, PortDescription, VirtioDevice, Vsock};
 
 #[cfg(feature = "tee")]
@@ -61,6 +66,8 @@ use crate::vmm_config::block::BlockBuilder;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use crate::vmm_config::fs::FsDeviceConfig;
 use crate::vmm_config::kernel_cmdline::DEFAULT_KERNEL_CMDLINE;
+#[cfg(target_os = "macos")]
+use crate::vstate::map_guest_ram_in_blocks;
 #[cfg(target_os = "linux")]
 use crate::vstate::KvmContext;
 #[cfg(all(target_os = "linux", feature = "tee"))]
@@ -88,9 +95,10 @@ use nix::unistd::isatty;
 use polly::event_manager::{Error as EventManagerError, EventManager};
 use utils::eventfd::EventFd;
 use utils::worker_message::WorkerMessage;
+#[cfg(target_os = "macos")]
+use utils::worker_message::RECLAIM_BLOCK_SIZE;
 #[cfg(all(target_arch = "x86_64", not(feature = "efi"), not(feature = "tee")))]
 use vm_memory::mmap::MmapRegion;
-#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use vm_memory::Address;
 use vm_memory::Bytes;
 #[cfg(not(feature = "aws-nitro"))]
@@ -186,6 +194,9 @@ pub enum StartMicrovmError {
     PeGzInvalid,
     /// Cannot open the file containing the kernel code.
     RawOpenKernel(io::Error),
+    /// Cannot create the balloon device.
+    #[cfg(not(feature = "tee"))]
+    CreateBalloonDevice(devices::virtio::BalloonError),
     /// Cannot initialize a MMIO Balloon device or add a device to the MMIO Bus.
     RegisterBalloonDevice(device_manager::mmio::Error),
     /// Cannot initialize a MMIO Block Device or add a device to the MMIO Bus.
@@ -375,6 +386,8 @@ impl Display for StartMicrovmError {
             RawOpenKernel(ref err) => {
                 write!(f, "Cannot open the file containing the kernel code: {err}")
             }
+            #[cfg(not(feature = "tee"))]
+            CreateBalloonDevice(ref err) => write!(f, "Cannot create the balloon device: {err:?}"),
             RegisterBalloonDevice(ref err) => {
                 let mut err_msg = format!("{err}");
                 err_msg = err_msg.replace('\"', "");
@@ -568,14 +581,16 @@ pub fn build_microvm(
 ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     let payload = choose_payload(vm_resources)?;
 
-    let (guest_memory, arch_memory_info, mut _shm_manager, payload_config) = create_guest_memory(
-        vm_resources
-            .vm_config()
-            .mem_size_mib
-            .ok_or(StartMicrovmError::MissingMemSizeConfig)?,
-        vm_resources,
-        &payload,
-    )?;
+    #[allow(unused_mut)]
+    let (guest_memory, mut arch_memory_info, mut _shm_manager, payload_config) =
+        create_guest_memory(
+            vm_resources
+                .vm_config()
+                .mem_size_mib
+                .ok_or(StartMicrovmError::MissingMemSizeConfig)?,
+            vm_resources,
+            &payload,
+        )?;
 
     let vcpu_config = vm_resources.vcpu_config();
 
@@ -611,7 +626,11 @@ pub fn build_microvm(
 
     #[cfg(not(feature = "tee"))]
     #[allow(unused_mut)]
-    let mut vm = setup_vm(&guest_memory, vm_resources.nested_enabled)?;
+    let mut vm = setup_vm(
+        &guest_memory,
+        &mut arch_memory_info,
+        vm_resources.nested_enabled,
+    )?;
 
     #[cfg(feature = "tee")]
     let (_kvm, vm) = {
@@ -771,15 +790,19 @@ pub fn build_microvm(
         .map_err(StartMicrovmError::Internal)?;
 
     #[cfg(target_arch = "x86_64")]
+    let reset_evt = EventFd::new(utils::eventfd::EFD_NONBLOCK)
+        .map_err(Error::EventFd)
+        .map_err(StartMicrovmError::Internal)?;
+
+    #[cfg(target_arch = "x86_64")]
     // Safe to unwrap 'serial_device' as it's always 'Some' on x86_64.
-    // x86_64 uses the i8042 reset event as the Vmm exit event.
     let mut pio_device_manager = PortIODeviceManager::new(
         Arc::new(Mutex::new(Cmos::new(
             arch_memory_info.ram_below_gap,
             arch_memory_info.ram_above_gap,
         ))),
         serial_devices,
-        exit_evt
+        reset_evt
             .try_clone()
             .map_err(Error::EventFd)
             .map_err(StartMicrovmError::Internal)?,
@@ -895,10 +918,11 @@ pub fn build_microvm(
         intc = {
             // If the system supports the in-kernel GIC, use it. Otherwise, fall back to the
             // userspace implementation.
-            let gic = match HvfGicV3::new(vm_resources.vm_config().vcpu_count.unwrap() as u64) {
-                Ok(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
-                Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
-            };
+            let gic: IrqChipDevice =
+                match HvfGicV3::new(vm_resources.vm_config().vcpu_count.unwrap() as u64) {
+                    Ok(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
+                    Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
+                };
             Arc::new(Mutex::new(gic))
         };
 
@@ -957,12 +981,17 @@ pub fn build_microvm(
         kernel_cmdline,
         vcpus_handles: Vec::new(),
         exit_evt,
+        #[cfg(target_arch = "x86_64")]
+        reset_evt,
+        reset_exit_code: vm_resources.reset_exit_code,
         exit_observers: Vec::new(),
         exit_code: exit_code.clone(),
         vm,
         mmio_device_manager,
         #[cfg(target_arch = "x86_64")]
         pio_device_manager,
+        #[cfg(target_os = "macos")]
+        ram_in_blocks: payload_config.ram_in_blocks,
     };
 
     // Set raw mode for FDs that are connected to legacy serial devices.
@@ -971,7 +1000,14 @@ pub fn build_microvm(
     }
 
     #[cfg(not(feature = "tee"))]
-    attach_balloon_device(&mut vmm, event_manager, intc.clone())?;
+    attach_balloon_device(
+        &mut vmm,
+        event_manager,
+        intc.clone(),
+        vm_resources.balloon_free_page_reporting_mode,
+        #[cfg(target_os = "macos")]
+        _sender.clone(),
+    )?;
     #[cfg(not(feature = "tee"))]
     attach_rng_device(&mut vmm, event_manager, intc.clone())?;
     let mut console_id = 0;
@@ -1019,6 +1055,7 @@ pub fn build_microvm(
             export_table.clone(),
             intc.clone(),
             virgl_flags,
+            vm_resources.gpu_render_server_fd,
             Box::from(&vm_resources.displays[..]),
             display_backend,
             #[cfg(target_os = "macos")]
@@ -1187,10 +1224,7 @@ fn load_external_kernel(
         KernelFormat::ImageBz2 => {
             let data: Vec<u8> = std::fs::read(external_kernel.path.clone())
                 .map_err(StartMicrovmError::ImageBz2OpenKernel)?;
-            if let Some(magic) = data
-                .windows(3)
-                .position(|window| window == [b'B', b'Z', b'h'])
-            {
+            if let Some(magic) = data.windows(3).position(|window| window == b"BZh") {
                 debug!("Found BZIP2 header on Image file at: 0x{magic:x}");
                 let (_, compressed) = data.split_at(magic);
                 let mut kernel_data: Vec<u8> = Vec::new();
@@ -1426,6 +1460,38 @@ pub struct PayloadConfig {
     entry_addr: GuestAddress,
     initrd_config: Option<InitrdConfig>,
     kernel_cmdline: Option<String>,
+    /// Whether guest RAM is mapped in blocks, see [`map_guest_ram_in_blocks`].
+    #[cfg(target_os = "macos")]
+    ram_in_blocks: bool,
+}
+
+/// Maps guest RAM in blocks with `map`, and returns whether it worked. If it didn't, the VM still
+/// has all of its RAM, and the balloon madvise()s the pages of free page reports instead of
+/// replacing them, see `Balloon::set_guest_ram_in_blocks()`.
+#[cfg(target_os = "macos")]
+fn map_ram_in_blocks(
+    guest_mem: &GuestMemoryMmap,
+    info: &ArchMemoryInfo,
+    map: impl FnOnce(&GuestMemoryMmap, Range<u64>) -> io::Result<()>,
+) -> bool {
+    let ram = info.ram_start_addr..info.ram_last_addr;
+    match map(guest_mem, ram.clone()) {
+        Ok(()) => {
+            info!(
+                "guest RAM: mapped in {} blocks of {} MiB",
+                (ram.end - ram.start).div_ceil(RECLAIM_BLOCK_SIZE),
+                RECLAIM_BLOCK_SIZE >> 20
+            );
+            true
+        }
+        Err(e) => {
+            warn!(
+                "guest RAM: couldn't map it in blocks of {} MiB: {e}",
+                RECLAIM_BLOCK_SIZE >> 20
+            );
+            false
+        }
+    }
 }
 
 pub fn create_guest_memory(
@@ -1450,7 +1516,7 @@ pub fn create_guest_memory(
     let (firmware_data, firmware_size) = (Some(EDK2_BINARY), Some(EDK2_BINARY.len()));
 
     #[cfg(target_arch = "x86_64")]
-    let (arch_mem_info, mut arch_mem_regions) = match payload {
+    let (mut arch_mem_info, mut arch_mem_regions) = match payload {
         #[cfg(not(feature = "tee"))]
         Payload::KernelMmap => {
             let (kernel_guest_addr, kernel_size) =
@@ -1483,7 +1549,7 @@ pub fn create_guest_memory(
         Payload::Firmware => arch::arch_memory_regions(mem_size, None, 0, 0, firmware_size),
     };
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    let (arch_mem_info, mut arch_mem_regions) = match payload {
+    let (mut arch_mem_info, mut arch_mem_regions) = match payload {
         Payload::ExternalKernel(external_kernel) => {
             arch::arch_memory_regions(mem_size, external_kernel.initramfs_size, None)
         }
@@ -1512,6 +1578,12 @@ pub fn create_guest_memory(
     let guest_mem = GuestMemoryMmap::from_ranges(&arch_mem_regions)
         .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
 
+    // Before anything is written to RAM, which this throws away.
+    #[cfg(target_os = "macos")]
+    let ram_in_blocks = vm_resources.balloon_free_page_reporting_mode
+        == FreePageReportingMode::Replace
+        && map_ram_in_blocks(&guest_mem, &arch_mem_info, map_guest_ram_in_blocks);
+
     let (guest_mem, entry_addr, initrd_config, cmdline) =
         load_payload(vm_resources, guest_mem, &arch_mem_info, payload)?;
 
@@ -1529,7 +1601,11 @@ pub fn create_guest_memory(
         entry_addr,
         initrd_config,
         kernel_cmdline: cmdline.clone(),
+        #[cfg(target_os = "macos")]
+        ram_in_blocks,
     };
+
+    arch_mem_info.guest_last_addr = guest_mem.last_addr().raw_value();
 
     Ok((guest_mem, arch_mem_info, shm_manager, payload_config))
 }
@@ -1549,6 +1625,7 @@ fn load_cmdline(vmm: &Vmm) -> std::result::Result<(), StartMicrovmError> {
 #[cfg(all(target_os = "linux", not(feature = "tee")))]
 pub(crate) fn setup_vm(
     guest_memory: &GuestMemoryMmap,
+    _arch_mem_info: &mut ArchMemoryInfo,
     _nested_enabled: bool,
 ) -> std::result::Result<Vm, StartMicrovmError> {
     let kvm = KvmContext::new()
@@ -1585,9 +1662,10 @@ pub(crate) fn setup_vm(
 #[cfg(target_os = "macos")]
 pub(crate) fn setup_vm(
     guest_memory: &GuestMemoryMmap,
+    arch_mem_info: &mut ArchMemoryInfo,
     nested_enabled: bool,
 ) -> std::result::Result<Vm, StartMicrovmError> {
-    let mut vm = Vm::new(nested_enabled)
+    let mut vm = Vm::new(arch_mem_info, nested_enabled)
         .map_err(Error::Vm)
         .map_err(StartMicrovmError::Internal)?;
     vm.memory_init(guest_memory)
@@ -1807,6 +1885,7 @@ fn create_vcpus_aarch64(
 
         let mut vcpu = Vcpu::new_aarch64(
             cpu_index,
+            mem_info.ipa_size,
             entry_addr,
             boot_receiver,
             exit_evt.try_clone().map_err(Error::EventFd)?,
@@ -2202,10 +2281,24 @@ fn attach_balloon_device(
     vmm: &mut Vmm,
     event_manager: &mut EventManager,
     intc: IrqChip,
+    free_page_reporting_mode: FreePageReportingMode,
+    #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
 ) -> std::result::Result<(), StartMicrovmError> {
     use self::StartMicrovmError::*;
 
     let balloon = Arc::new(Mutex::new(devices::virtio::Balloon::new().unwrap()));
+    #[cfg(target_os = "macos")]
+    {
+        let mut balloon = balloon.lock().unwrap();
+        balloon.set_free_page_reporting_mode(free_page_reporting_mode);
+        balloon.set_guest_ram_in_blocks(vmm.ram_in_blocks);
+        balloon
+            .set_map_sender(map_sender)
+            .map_err(CreateBalloonDevice)?;
+    }
+    // Only macOS implements a mode other than the default.
+    #[cfg(not(target_os = "macos"))]
+    let _ = free_page_reporting_mode;
 
     event_manager
         .add_subscriber(balloon.clone())
@@ -2267,6 +2360,7 @@ fn attach_gpu_device(
     #[cfg(not(feature = "tee"))] mut export_table: Option<ExportTable>,
     intc: IrqChip,
     virgl_flags: u32,
+    render_server_fd: Option<RawFd>,
     displays: Box<[DisplayInfo]>,
     display_backend: DisplayBackend<'static>,
     #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
@@ -2276,6 +2370,7 @@ fn attach_gpu_device(
     let gpu = Arc::new(Mutex::new(
         devices::virtio::Gpu::new(
             virgl_flags,
+            render_server_fd,
             displays,
             display_backend,
             #[cfg(target_os = "macos")]
@@ -2368,6 +2463,48 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn test_create_guest_memory_maps_ram_in_blocks_only_when_asked() {
+        const MIB: u64 = 1 << 20;
+        for (mode, entry_size) in [
+            (FreePageReportingMode::Replace, RECLAIM_BLOCK_SIZE),
+            (FreePageReportingMode::Default, 64 * MIB),
+        ] {
+            let mut vm_resources = VmResources::default();
+            vm_resources.balloon_free_page_reporting_mode = mode;
+            let (guest_memory, info, _shm_manager, payload_config) =
+                create_guest_memory(64, &vm_resources, &Payload::Empty).unwrap();
+            assert_eq!(
+                payload_config.ram_in_blocks,
+                mode == FreePageReportingMode::Replace
+            );
+            assert_eq!(info.ram_last_addr - info.ram_start_addr, 64 * MIB);
+            for addr in [info.ram_start_addr, info.ram_last_addr - 1] {
+                let host_addr = guest_memory.get_host_address(GuestAddress(addr)).unwrap();
+                let entry = crate::macos::vm_map::entry(host_addr as u64);
+                assert_eq!(entry.size, entry_size, "{mode:?}, guest {addr:#x}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_ram_that_cant_be_mapped_in_blocks_is_reported() {
+        let (guest_memory, info, _shm_manager, _payload_config) =
+            create_guest_memory(64, &VmResources::default(), &Payload::Empty).unwrap();
+
+        let mut asked = None;
+        let in_blocks = map_ram_in_blocks(&guest_memory, &info, |_, ram| {
+            asked = Some(ram);
+            Err(io::Error::from_raw_os_error(libc::ENOMEM))
+        });
+        assert!(!in_blocks);
+        assert_eq!(asked, Some(info.ram_start_addr..info.ram_last_addr));
+
+        assert!(map_ram_in_blocks(&guest_memory, &info, |_, _| Ok(())));
+    }
+
+    #[test]
     #[cfg(target_arch = "x86_64")]
     fn test_create_vcpus_x86_64() {
         let vcpu_count = 2;
@@ -2379,9 +2516,9 @@ pub mod tests {
             nested_enabled: false,
         };
 
-        let (guest_memory, _arch_memory_info, _shm_manager, _payload_config) =
+        let (guest_memory, mut arch_memory_info, _shm_manager, _payload_config) =
             default_guest_memory(128).unwrap();
-        let vm = setup_vm(&guest_memory, false).unwrap();
+        let vm = setup_vm(&guest_memory, &mut arch_memory_info, false).unwrap();
         let _kvmioapic = KvmIoapic::new(&vm.fd()).unwrap();
 
         // Dummy entry_addr, vcpus will not boot.
@@ -2403,9 +2540,9 @@ pub mod tests {
     #[test]
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn test_create_vcpus_aarch64() {
-        let (guest_memory, arch_memory_info, _shm_manager, _payload_config) =
+        let (guest_memory, mut arch_memory_info, _shm_manager, _payload_config) =
             default_guest_memory(128).unwrap();
-        let vm = setup_vm(&guest_memory, false).unwrap();
+        let vm = setup_vm(&guest_memory, &mut arch_memory_info, false).unwrap();
         let vcpu_count = 2;
 
         let vcpu_config = VcpuConfig {
