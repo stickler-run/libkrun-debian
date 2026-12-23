@@ -1,2 +1,3 @@
 usr/bin/crun
+usr/bin/krun
 usr/lib/*/libcrun.a

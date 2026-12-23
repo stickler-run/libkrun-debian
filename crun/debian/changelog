@@ -1,3 +1,10 @@
+crun (1.31-1~bpo13+1+libkrun1) trixie-backports; urgency=medium
+
+  * Build with libkrun support (--with-libkrun).
+  * Depend on libkrun1 and libkrunfw5 for the krun handler.
+
+ -- Amp <amp@localhost>  Wed, 23 Dec 2026 21:10:00 +0000
+
 crun (1.31-1~bpo13+1) trixie-backports; urgency=medium
 
   * Rebuild for trixie-backports.

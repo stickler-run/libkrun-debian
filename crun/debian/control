@@ -12,6 +12,7 @@ Build-Depends:
  libcap-dev,
  libcriu-dev [amd64 arm64 ppc64el s390x],
  libjson-c-dev,
+ libkrun-dev (>= 1.19.8),
  libseccomp-dev,
  libsystemd-dev,
  libwasmedge-dev [amd64 arm64],
@@ -26,6 +27,8 @@ Architecture: any
 Depends:
  ${misc:Depends},
  ${shlibs:Depends},
+ libkrun1 (>= 1.19.8),
+ libkrunfw5 (>= 5.6.5),
 Recommends:
  libcriu2 [amd64 arm64 ppc64el s390x],
 Suggests:
