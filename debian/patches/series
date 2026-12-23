@@ -1,5 +1,2 @@
 cargo-path.patch
-vm-memory-0.16.patch
-rand-0.10.patch
-relax-deps.patch
 fix-build-path.patch

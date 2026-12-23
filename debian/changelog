@@ -1,3 +1,13 @@
+libkrun (1.19.4-2) trixie; urgency=medium
+
+  * Build using cargo/rustc 1.99.1 from trixie-backports and the upstream
+    Cargo.lock.
+  * Drop unavailable libkrunfw-dev and librust-*-dev build dependencies.
+  * Require cargo, rustc, and libstd-rust-dev 1.99.1 from trixie-backports.
+  * Install libkrun.pc with the Debian multiarch library directory.
+
+ -- Amp <amp@localhost>  Wed, 23 Dec 2026 20:00:00 +0000
+
 libkrun (1.19.4-1) unstable; urgency=medium
 
   * Initial Package (Closes: #1142384)
