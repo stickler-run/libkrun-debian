@@ -1,0 +1,16 @@
+libkrunfw (5.6.5+ds-1) trixie; urgency=medium
+
+  * New upstream release 5.6.5.
+  * Build with the upstream libkrun/linux v5.6.5-6.12.115 kernel tag.
+  * Enable the 5.6.x x86 config options (ACPI, PCI/virtio-pci, Landlock,
+    ZRAM/swap/MGLRU/PSI, PAT/MTRR, 32-bit x86 guests, virtio-media).
+  * Drop obsolete do-not-install-in-lib64 patch; upstream now installs to
+    the Debian multiarch library directory.
+
+ -- Amp <amp@localhost>  Wed, 23 Dec 2026 20:45:00 +0000
+
+libkrunfw (5.5.0+ds-1) unstable; urgency=medium
+
+  * Initial Package (Closes: #1141964)
+
+ -- Ben Westover <bjw@debian.org>  Sun, 12 Jul 2026 17:06:16 -0400
