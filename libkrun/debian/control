@@ -4,10 +4,10 @@ Maintainer: Debian Rust Maintainers <pkg-rust-maintainers@alioth-lists.debian.ne
 Uploaders: Ben Westover <bjw@debian.org>
 Build-Depends: dpkg-dev (>= 1.22.5),
  debhelper-compat (= 13),
- cargo:native (>= 1.99.1),
- rustc:native (>= 1.99.1),
+ cargo:native (>= 1.93.1),
+ rustc:native (>= 1.93.1),
  python3,
- libstd-rust-dev (>= 1.99.1),
+ libstd-rust-dev (>= 1.93.1),
  pkg-config,
  patchelf,
  libdrm-dev,

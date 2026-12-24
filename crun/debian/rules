@@ -3,7 +3,6 @@
 include /usr/share/dpkg/architecture.mk
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
-DEB_CONFIGOPTS += --enable-embedded-blake3
 DEB_CONFIGOPTS += --with-libkrun
 
 ifneq (,$(findstring $(DEB_HOST_ARCH),amd64 arm64))

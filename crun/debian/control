@@ -9,6 +9,7 @@ Build-Depends:
  debhelper-compat (= 13),
  go-md2man,
  gperf,
+ libblake3-dev,
  libcap-dev,
  libcriu-dev [amd64 arm64 ppc64el s390x],
  libjson-c-dev,

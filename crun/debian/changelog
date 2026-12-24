@@ -1,3 +1,13 @@
+crun (1.31-1ubuntu1+libkrun1) resolute; urgency=medium
+
+  * Port to Ubuntu 26.04 (resolute).
+  * Use the system libblake3 implementation instead of the embedded copy;
+    libblake3-dev is available in Ubuntu 26.04.
+  * Build with libkrun support (--with-libkrun).
+  * Depend on libkrun1 and libkrunfw5 for the krun handler.
+
+ -- Amp <amp@localhost>  Thu, 24 Dec 2026 00:35:00 +0000
+
 crun (1.31-1~bpo13+1+libkrun1) trixie-backports; urgency=medium
 
   * Build with libkrun support (--with-libkrun).

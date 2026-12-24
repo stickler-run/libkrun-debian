@@ -1,26 +1,23 @@
 # krun-stack
 
-Debian packaging monorepo for the libkrun stack on Debian 13 (trixie).
+Debian-format packaging monorepo for the libkrun stack on Ubuntu 26.04
+(resolute). The `main` branch carries the Debian 13 (trixie) packaging.
 
 | Package | Version | Directory | Notes |
 | --- | --- | --- | --- |
-| libkrun | 1.19.8-1 | `libkrun/` | Requires cargo/rustc 1.99.1 from trixie-backports |
-| libkrunfw | 5.6.5+ds-1 | `libkrunfw/` | Fetches the kernel from `libkrun/linux` tag `v5.6.5-6.12.115` at build time |
-| crun | 1.31-1~bpo13+1+libkrun1 | `crun/` | Built with `--with-libkrun`; depends on libkrun1 and libkrunfw5 |
+| libkrun | 1.19.8-1ubuntu1 | `libkrun/` | Builds with cargo/rustc 1.93.1 from resolute |
+| libkrunfw | 5.6.5+ds-1ubuntu1 | `libkrunfw/` | Fetches the kernel from `libkrun/linux` tag `v5.6.5-6.12.115` at build time |
+| crun | 1.31-1ubuntu1+libkrun1 | `crun/` | Built with `--with-libkrun` and the system libblake3; depends on libkrun1 and libkrunfw5 |
 
 Each directory is a separate Debian source package with its own `debian/`
 directory. Build them in dependency order with `./build.sh` or individually
 with `dpkg-buildpackage -us -uc -b`.
 
-Enable trixie-backports and install the newer Rust toolchain before building
-libkrun:
-
-```sh
-echo 'deb http://deb.debian.org/debian trixie-backports main' \
-    > /etc/apt/sources.list.d/trixie-backports.list
-apt-get update
-apt-get -t trixie-backports install cargo rustc libstd-rust-dev
-```
+Ubuntu 26.04 provides the required Rust toolchain (cargo/rustc 1.93.1) and
+libblake3-dev in its archive, so no backports are needed. Install each
+package's build dependencies from its `debian/control` before building
+(for example with `apt-get build-dep` after enabling `deb-src` entries, or
+`mk-build-deps -ir <package>/debian/control` from `devscripts` and `equivs`).
 
 Install `libkrun-dev` from the built libkrun package before building crun,
 since crun checks for `libkrun.h` at configure time.
