@@ -1,180 +1,253 @@
 # GitHub Actions plan for Debian and Ubuntu package builds
 
-This is a plan for building the krun-stack packages on GitHub Actions. It
-covers Debian 13 (trixie) from `main` and Ubuntu 26.04 (resolute) from
-`ubuntu-26.04`, with a reusable build workflow and an optional publishing
-stage.
+This plan covers building the krun-stack packages for Debian 13 (trixie)
+from `main` and Ubuntu 26.04 (resolute) from `ubuntu-26.04`, rebuilding only
+packages affected by a change, publishing `.deb` files as GitHub Release
+assets, and serving one signed APT repository from GitHub Pages whose pool
+paths redirect to releases across multiple repositories.
 
 ## Goals
 
+- Rebuild only affected packages: a crun change must not rebuild libkrunfw,
+  and a libkrunfw change must not rebuild libkrun or crun.
 - Build binary packages for both distributions on pull requests, branch
   pushes, manual runs, and releases.
-- Run the same build and smoke-test steps for both distributions, keeping
-  only the distro-specific setup in a small matrix or input.
-- Upload `.deb`, `.changes`, and `.buildinfo` files as workflow artifacts.
-- Leave room for a later signed APT repository or GitHub Release publishing
-  job without mixing publishing credentials into the build job.
+- Store `.deb` binaries in each source repository's GitHub Releases; GitHub
+  Pages stores only APT metadata (keyring, indexes, signatures, manifest).
+- Aggregate packages from this repository and other repositories (for
+  example `linux-azure-repo`) into one APT repository with per-suite indexes.
+- Keep signing keys and publishing credentials out of pull-request and
+  ordinary build jobs.
 
-## Proposed workflow layout
+## Repositories and workflow layout
+
+This package monorepo:
 
 ```
 .github/workflows/
-  build-packages.yml    # reusable workflow (workflow_call)
-  ci-debian.yml         # pull_request/push for main, workflow_dispatch
-  ci-ubuntu.yml         # pull_request/push for ubuntu-26.04, workflow_dispatch
-  release-packages.yml  # optional: tags/manual, calls build-packages.yml and publishes
+  build-packages.yml    # reusable: inputs distro, package, ref
+  ci-debian.yml         # PR/push main + workflow_dispatch
+  ci-ubuntu.yml         # PR/push ubuntu-26.04 + workflow_dispatch
+  release-package.yml   # workflow_dispatch/tag: build, GitHub Release, dispatch apt-repo
 ```
 
-`build-packages.yml` contains all build logic. `ci-debian.yml` and
-`ci-ubuntu.yml` are thin callers that pass the distribution-specific inputs.
-The reusable workflow and both callers should exist on both branches so each
-branch can run its own CI and so a new branch only needs a new caller.
+Separate `apt-repo` repository:
 
-A single workflow with a branch-conditioned matrix would also work, but the
-reusable workflow makes it easier to add future targets such as Ubuntu 26.10
-or arm64 runners without duplicating the build steps.
+```
+.github/workflows/
+  apt-publish.yml       # repository_dispatch/workflow_dispatch: metadata, signing, Pages deploy
+```
 
-## Branch and distribution mapping
+`apt-publish.yml` can follow the same split as the existing Stickler
+pipeline: an `apt-build-sign` job in the `apt-publish` environment with the
+signing key, followed by an `apt-deploy` job in the `github-pages`
+environment with `pages: write` and `id-token: write` but no signing key.
 
-| Branch | Distribution input | Container image | Differences |
-| --- | --- | --- | --- |
-| `main` | `debian-trixie` | `debian:trixie` | Add trixie-backports and install cargo/rustc/libstd-rust-dev 1.99.1. Build crun with embedded blake3; do not install libblake3-dev. |
-| `ubuntu-26.04` | `ubuntu-26.04` | `ubuntu:26.04` (or `ubuntu:resolute`) | Use resolute's cargo/rustc/libstd-rust-dev 1.93.1. Install libblake3-dev and build crun with system blake3. |
+Other package repositories (such as `linux-azure-repo`) need a release
+workflow that creates a GitHub Release with their `.deb` assets and
+dispatches `apt-repo`; they do not own or deploy the Pages site.
 
-Inputs to `build-packages.yml`:
+## Branch, distribution, and suite mapping
 
-- `distro`: `debian-trixie` or `ubuntu-26.04`
-- `ref`: optional git ref; defaults to the caller's ref
-- `upload_artifacts`: boolean, default `true`
+| Branch | Distro input | APT suite | Container image | Differences |
+| --- | --- | --- | --- | --- |
+| `main` | `debian-trixie` | `trixie` | `debian:trixie` | Add trixie-backports and install cargo/rustc/libstd-rust-dev 1.99.1. Build crun with embedded blake3; do not install libblake3-dev. |
+| `ubuntu-26.04` | `ubuntu-26.04` | `resolute` | `ubuntu:26.04` (or `ubuntu:resolute`) | Use resolute's cargo/rustc/libstd-rust-dev 1.93.1. Install libblake3-dev and build crun with system blake3. |
 
-The workflow maps `distro` to the container image, apt sources, and Rust
-setup in one step so callers stay small.
+Keep separate branches for the two distributions. Debian and Ubuntu need
+different static `debian/control` and `debian/rules` settings (Rust version,
+blake3 mode) and different changelog versions/distributions. Use `main` as
+the source of truth for upstream source updates and cherry-pick or merge the
+source-only delta forward into `ubuntu-26.04`.
 
-## Triggers and permissions
+### Release tags
 
-`ci-debian.yml`:
+Git tags are repository-global, so a release tag must identify both the
+distribution suite and the package version without colliding across
+branches. Use URL-safe single path segments, for example:
 
-- `pull_request` with `branches: [main]`
-- `push` with `branches: [main]`
-- `workflow_dispatch`
+- `trixie-crun-1.32-1`
+- `resolute-crun-1.32-1`
+- `trixie-libkrunfw-5.6.5+ds-1`
 
-`ci-ubuntu.yml`:
+Avoid `/` and `~` in tags (replace `~` with `-` or `.` if needed). Keep the
+real Debian version in package metadata and in the `.deb` asset filename.
 
-- `pull_request` with `branches: [ubuntu-26.04]`
-- `push` with `branches: [ubuntu-26.04]`
-- `workflow_dispatch`
+## Change detection and rebuild rules
 
-Workflow permissions should default to `contents: read`. Build jobs need no
-secrets. Publishing credentials belong only in the optional release job.
+Use package-scoped path filters (separate workflow callers or a
+`paths-filter` job) so each change builds only its dependency closure:
 
-Use a concurrency group per workflow and ref, with
-`cancel-in-progress: ${{ github.event_name == 'pull_request' }}` so superseded
-PR runs cancel but branch builds finish.
+| Changed path | Packages to build |
+| --- | --- |
+| `libkrunfw/**` | libkrunfw only |
+| `libkrun/**` | libkrun, then crun against the newly built headers |
+| `crun/**` | crun only |
+| docs (`README.md`, `MAINTENANCE.md`, `docs/**`) | none |
+
+When crun is built without libkrun being rebuilt in the same run, install
+`libkrun-dev`, `libkrun1`, and `libkrunfw5` from the APT repository (or
+download the latest release artifacts) instead of rebuilding them. When
+libkrun changes, build crun in the same workflow using the freshly built
+libkrun packages. libkrunfw is not a build dependency of libkrun or crun, so
+it is only rebuilt when its own directory changes.
 
 ## Reusable build workflow
 
-Run the build job on `ubuntu-latest` using a job container selected by the
-distribution input, or explicitly via `docker run` if container jobs cause
-tooling issues. The job needs network access for apt and for libkrunfw's
-kernel clone. Set `timeout-minutes: 45`.
+`build-packages.yml` takes `distro`, `package`, and an optional `ref`, and
+builds one package at a time:
 
-Steps:
-
-1. **Checkout** the requested ref with `actions/checkout`.
-2. **Prepare the build environment**:
+1. Checkout the requested ref.
+2. Prepare the distribution environment:
    - Install `build-essential`, `devscripts`, `equivs`, `ca-certificates`, and
      `git`.
-   - For Debian, add the `trixie-backports` apt source and install
-     `cargo rustc libstd-rust-dev` from `trixie-backports`.
+   - For Debian, add `trixie-backports` and install `cargo rustc
+     libstd-rust-dev` from it.
    - For Ubuntu, install `cargo rustc libstd-rust-dev` from the archive.
-   - Install each package's remaining Build-Depends with
-     `mk-build-deps -ir <package>/debian/control` in dependency order, or
-     keep an explicit apt list in a script shared by both distros. Using the
-     control files avoids drifting from packaging.
-3. **Build libkrunfw**:
-   `cd libkrunfw && dpkg-checkbuilddeps && dpkg-buildpackage -us -uc -b`.
-4. **Build libkrun**:
-   `cd libkrun && dpkg-checkbuilddeps && dpkg-buildpackage -us -uc -b`.
-5. **Install the built libkrun packages** (`libkrun1_*.deb`,
-   `libkrun-dev_*.deb`, `libkrunfw5_*.deb`) with `apt-get install -y` or
-   `dpkg -i` followed by `apt-get -f install -y`, so the crun configure check
-   finds `libkrun.h` and the runtime dependencies are satisfied.
-6. **Build crun**:
-   `cd crun && dpkg-checkbuilddeps && dpkg-buildpackage -us -uc -b`.
-7. **Collect artifacts** into `dist/`: copy `*.deb`, `*.changes`, and
-   `*.buildinfo` from the repository root (dpkg-buildpackage writes them to
-   the parent of each package directory).
-8. **Smoke-test the installed packages**:
-   - `crun --version` must contain `+LIBKRUN` (and `+WASM:wasmedge` on
-     amd64/arm64).
-   - `/usr/bin/krun` must resolve to `/usr/bin/crun`.
-   - `dpkg-deb -I dist/crun_*.deb` must list `libkrun1` and `libkrunfw5` in
-     `Depends`.
-   - Check that libkrunfw's kernel tag is the expected one and that the
-     packages built with no missing dependencies.
-9. **Upload artifacts** with `actions/upload-artifact`:
-   name `krun-stack-${{ inputs.distro }}-${{ github.sha }}`, path `dist/*`,
-   `if-no-files-found: error`, retention 14 to 30 days.
+   - Install package Build-Depends from the package's `debian/control` using
+     `mk-build-deps -ir`.
+3. Build the requested package with `dpkg-checkbuilddeps` followed by
+   `dpkg-buildpackage -us -uc -b`.
+4. Collect `*.deb`, `*.changes`, and `*.buildinfo` from the repository root
+   into `dist/`.
+5. Run smoke tests when relevant:
+   - `crun --version` contains `+LIBKRUN` and `+WASM:wasmedge` on amd64/arm64.
+   - `/usr/bin/krun` resolves to `/usr/bin/crun`.
+   - `dpkg-deb -I` shows the expected `libkrun1`/`libkrunfw5` dependencies.
+   - libkrunfw's kernel tag matches the expected upstream tag.
+6. Upload `dist/*` as a workflow artifact for PR/push builds, or attach it
+   to a GitHub Release from the release workflow.
 
-`build.sh` can be used as a reference, but CI should run the steps
-explicitly because it must install libkrun-dev between the libkrun and crun
-builds. Consider adding an optional install mode to `build.sh` later if both
-local and CI builds should share one script.
+Set `timeout-minutes: 45`; libkrunfw's kernel clone and build dominates the
+run, and libkrun's Rust LTO build is the next slowest step. Start without
+caching; optionally cache the cargo registry and `libkrun/target` keyed by
+`Cargo.lock` plus Rust version. Avoid caching the kernel tree initially.
 
-## Caching and performance
+Start with `amd64`. Add native arm64 runners later for `arm64`; keep
+`riscv64` out of the first workflow because kernel builds under emulation are
+impractical.
 
-- Start without caching. Measure a baseline first; libkrunfw's Linux kernel
-  build dominates the run.
-- Optionally cache the cargo registry (`~/.cargo/registry`) and
-  `libkrun/target` keyed by `libkrun/Cargo.lock` plus the Rust version.
-- Avoid caching the kernel source/build tree initially; it is large and
-  changes with every libkrunfw version. If needed, cache
-  `libkrunfw/linux-v*` separately keyed by the kernel tag.
-- Use `apt-get` with a local archive cache only if apt downloads become
-  noticeable.
+## Release-linked APT repository
 
-## Architectures
+This adapts the Stickler release design: GitHub Pages serves only APT
+metadata, while each `.deb` stays attached to a GitHub Release in the source
+repository.
 
-Start with `amd64` on GitHub-hosted x86_64 runners. The packages declare
-`amd64 arm64 riscv64` (libkrun/libkrunfw) and `any` (crun):
+### Pages layout
 
-- `arm64`: add native arm64 GitHub runners when available; kernel builds
-  under emulation are too slow.
-- `riscv64`: QEMU emulation is only practical for small C packages, not for
-  the libkrunfw kernel build; keep it out of the first workflow.
+```
+/apt/<archive-keyring>.pgp
+/apt/dists/<suite>/main/binary-amd64/Packages*
+/apt/dists/<suite>/main/binary-amd64/Release
+/apt/dists/<suite>/Release
+/apt/dists/<suite>/InRelease
+/apt/dists/<suite>/Release.gpg
+/apt/manifest.txt
+```
 
-Add architecture as an explicit matrix input later rather than branching
-inside the build steps.
+There is no `pool/` directory of binaries on Pages. Each `Packages` entry
+uses a repository-namespaced `Filename`:
 
-## Optional publishing workflow
+```
+Filename: pool/<repo-id>/<tag>/<asset>.deb
+```
 
-Keep publishing separate from PR and push builds. `release-packages.yml` can
-be triggered by `workflow_dispatch` or by `v*` tags, call
-`build-packages.yml` for each distribution, download the artifacts, and then
-either:
+For example:
 
-1. **Simple first step:** attach the `.deb` files to a GitHub Release with
-   `gh release upload`. This needs `contents: write` only in the release job.
-2. **Signed APT repository later:** publish per-suite repositories
-   (`dists/trixie/...` and `dists/resolute/...`) with separate `pool/`
-   directories, generated using `reprepro` or `apt-ftparchive`. Sign the
-   repository `Release` files with a GPG key stored in repository secrets
-   and host the result on GitHub Pages or object storage. Do not mix Debian
-   and Ubuntu suites in one distribution, and never expose signing secrets
-   to pull-request jobs.
+```
+pool/krun/trixie-crun-1.32-1/crun_1.32-1~bpo13+1+libkrun1_amd64.deb
+pool/linux-azure/trixie-linux-azure-6.8/linux-azure_6.8-1_amd64.deb
+```
 
-Start with workflow artifacts and a manual GitHub Release upload. Add a
-signed APT repository only after the hosting and signing key ownership are
-decided.
+`<repo-id>` is a short configured identifier (`krun`, `linux-azure`, ...);
+including it prevents collisions between repositories and tags.
+
+### Redirecting pool URLs to releases
+
+Use a Cloudflare Redirect Rule per source repository (recommended; simple
+and keeps repository mappings independent):
+
+- `https://<apt-domain>/apt/pool/krun/*/*.deb` redirects to
+  `https://github.com/<owner>/<libkrun-repo>/releases/download/${1}/${2}.deb`
+- `https://<apt-domain>/apt/pool/linux-azure/*/*.deb` redirects to
+  `https://github.com/<owner>/<linux-azure-repo>/releases/download/${1}/${2}.deb`
+
+The first wildcard captures the release tag and the second captures the
+asset filename without `.deb`. APT follows the HTTP 302 to the GitHub
+Release asset. If there are many repositories or asset filenames with `+`
+or `~` need explicit URL encoding, a single Cloudflare Worker on
+`/apt/pool/*` can perform the same mapping.
+
+A custom domain proxied through Cloudflare is required for redirect rules
+(as in the Stickler document); bare `github.io` Pages URLs cannot have
+Cloudflare redirects. GitHub Release assets must be publicly downloadable
+(public repositories), or a Worker/proxy would need to authenticate.
+
+### Publishing flow
+
+1. **Source repository release workflow** builds the changed package(s),
+   creates a GitHub Release for the suite/package tag, attaches the `.deb`
+   (and `.changes`/`.buildinfo`) assets, and dispatches `apt-repo` with
+   `{repo_id, tag, suite, packages}`. This cross-repository dispatch needs a
+   PAT or GitHub App token, or `apt-repo` can run a scheduled/manual scan of
+   configured releases to avoid that credential.
+2. **`apt-build-sign` in `apt-repo`** runs in the `apt-publish` environment
+   with the signing key secret and `contents: read` only. It downloads the
+   release assets into a temporary staging tree at
+   `pool/<repo-id>/<tag>/`, generates `Packages` with `apt-ftparchive`
+   (or `reprepro`) per suite/architecture, compresses the indexes, writes
+   and signs `Release`/`InRelease`/`Release.gpg`, verifies the signatures
+   with `sqv` or `gpgv`, computes `manifest.txt` SHA-256 digests, and
+   uploads the signed metadata artifact. The staging binaries are discarded,
+   never deployed to Pages.
+3. **`apt-deploy` in `apt-repo`** runs in the `github-pages` environment
+   with `pages: write` and `id-token: write` but no signing key. It checks
+   out the Pages branch, verifies the live `manifest.txt` digest matches
+   the `base_manifest_sha256` from `apt-build-sign` (compare-and-swap),
+   overlays the metadata into the Pages site, uploads the Pages artifact,
+   and deploys under the shared `pages` concurrency group. On a CAS
+   mismatch (overlapping publishes), abort and re-run the publish job.
+4. **`--rebuild` mode** scans all releases across every configured source
+   repository and reconstructs the complete `trixie`/`resolute` metadata
+   from the `.deb` assets. Binaries remain on GitHub Releases; only metadata
+   is rebuilt.
+5. **Idempotency**: if a package version is already present in a suite,
+   skip it so repeated dispatches or `--rebuild` runs do not churn the
+   index. Keep packages from other repositories in the same suite when
+   merging.
+
+### Multiple repositories
+
+Yes, this is feasible with multiple repositories. The key additions over
+the single-repository Stickler setup are:
+
+- Namespace `Filename` with `<repo-id>/<tag>` so assets from different
+  repositories and releases cannot collide.
+- Keep one central `apt-repo` repository as the only writer to Pages,
+  signing-key owner, and CAS coordinator; source repositories only publish
+  GitHub Releases and trigger it.
+- Map each `<repo-id>` to its GitHub repository in `apt-repo` configuration
+  and add one Cloudflare redirect rule per repository (or a Worker mapping).
+- Use public repositories (or a Worker with a token) so APT clients can
+  download release assets; GitHub Release assets are not subject to Pages
+  storage limits.
+- Give each repository a release workflow that uploads its `.deb` assets to
+  a GitHub Release and dispatches `apt-repo`; `linux-azure-repo` needs no
+  other integration work.
 
 ## Implementation order
 
-1. Add `MAINTENANCE.md` and this plan to both branches.
-2. Add `build-packages.yml`, `ci-debian.yml`, and `ci-ubuntu.yml`; run on
-   `workflow_dispatch` first to validate the container images and build
-   steps.
-3. Enable pull-request and push triggers; add artifact upload and smoke
-   checks.
-4. Add caching and arm64 runners if build time or architecture coverage
+1. Add path-filtered `build-packages.yml`, `ci-debian.yml`, and
+   `ci-ubuntu.yml` to both branches; validate with `workflow_dispatch` for
+   each package and test that crun-only and libkrunfw-only changes rebuild
+   only the expected packages.
+2. Add `release-package.yml` to build a selected package, create the GitHub
+   Release with `.deb` assets, and dispatch `apt-repo`.
+3. Create the `apt-repo` repository with the metadata/signing/deploy
+   workflow adapted from Stickler; configure the custom domain, Cloudflare
+   redirect rules, environments, and signing key; test dry-run signing and
+   `--rebuild`.
+4. Add the release workflow and `repo-id` mapping for `linux-azure-repo`,
+   then verify both repositories' packages appear in the same suite index.
+5. Add caching and arm64 runners if build time or architecture coverage
    requires them.
-5. Add `release-packages.yml` with the chosen publishing target.
