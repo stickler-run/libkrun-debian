@@ -7,7 +7,7 @@ Debian-format packaging monorepo for the libkrun stack on Ubuntu 26.04
 | --- | --- | --- | --- |
 | libkrun | 1.19.8-1ubuntu1 | `libkrun/` | Builds with cargo/rustc 1.93.1 from resolute |
 | libkrunfw | 5.6.5+ds-1ubuntu1 | `libkrunfw/` | Fetches the kernel from `libkrun/linux` tag `v5.6.5-6.12.115` at build time |
-| crun | 1.31-1ubuntu1+libkrun1 | `crun/` | Built with `--with-libkrun` and the system libblake3; depends on libkrun1 and libkrunfw5 |
+| crun | 1.32-1ubuntu1+libkrun1 | `crun/` | Built with `--with-libkrun` and the system libblake3; depends on libkrun1 and libkrunfw5 |
 
 Each directory is a separate Debian source package with its own `debian/`
 directory. Build them in dependency order with `./build.sh` or individually

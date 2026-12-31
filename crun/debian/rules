@@ -50,5 +50,6 @@ endif
 	-$(RM) debian/tmp/usr/lib/*/*.la
 
 execute_after_dh_gencontrol:
-	# ensure we are linking against json-c, and not building the embedded copy
+	# ensure we are linking against json-c and blake3, and not building the embedded copies
 	grep -q json-c debian/crun.substvars
+	grep -q blake3 debian/crun.substvars

@@ -1,3 +1,15 @@
+crun (1.32-1ubuntu1+libkrun1) resolute; urgency=medium
+
+  * New upstream release 1.32.
+    - Fixes CVE-2026-133553: do not look up the destination of a mount by
+      name after mounting it.
+    - Includes krun handler and other container runtime fixes.
+  * Use the system libblake3 implementation instead of the embedded copy.
+  * Build with libkrun support (--with-libkrun).
+  * Depend on libkrun1 and libkrunfw5 for the krun handler.
+
+ -- Amp <amp@localhost>  Thu, 31 Dec 2026 18:20:00 +0000
+
 crun (1.31-1ubuntu1+libkrun1) resolute; urgency=medium
 
   * Port to Ubuntu 26.04 (resolute).
