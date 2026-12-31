@@ -57,6 +57,8 @@
 #  include <sys/capability.h>
 #endif
 #include <sys/ioctl.h>
+#include <sys/file.h>
+#include <limits.h>
 #include <termios.h>
 #include <grp.h>
 #include <git-version.h>
@@ -547,6 +549,7 @@ libcrun_container_free (libcrun_container_t *ctr)
   if (ctr->proc_fd >= 0)
     close (ctr->proc_fd);
 
+  free (ctr->config_fds);
   free (ctr->config_file_content);
   free (ctr->config_file);
   free (ctr);
@@ -1232,6 +1235,10 @@ setup_terminal (struct container_entrypoint_s *entrypoint_args, libcrun_containe
     }
   else if (entrypoint_args->has_terminal_socket_pair && console_socketpair >= 0)
     {
+      ret = libcrun_clear_onlcr (terminal_fd, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
       ret = send_fd_to_socket (console_socketpair, terminal_fd, err);
       if (UNLIKELY (ret < 0))
         return ret;
@@ -1371,6 +1378,19 @@ delayed_pidns_fork_cb (void *data, libcrun_error_t *err)
   return do_delayed_pidns_fork (d->sync_socket, d->own_pid, err);
 }
 
+static void
+close_config_fds (libcrun_container_t *container)
+{
+  size_t i;
+
+  for (i = 0; i < container->config_fds_len; i++)
+    close (container->config_fds[i]);
+
+  free (container->config_fds);
+  container->config_fds = NULL;
+  container->config_fds_len = 0;
+}
+
 static int
 container_init_setup (void *args, pid_t *own_pid, char *notify_socket,
                       int sync_socket, char **exec_path, libcrun_error_t *err)
@@ -1434,6 +1454,8 @@ container_init_setup (void *args, pid_t *own_pid, char *notify_socket,
   ret = libcrun_set_mounts (entrypoint_args, container, rootfs, send_sync_cb, &sync_socket, err);
   if (UNLIKELY (ret < 0))
     return ret;
+
+  close_config_fds (container);
 
   /* The createContainer hooks MUST run after the mounts are set up but before
      the pivot_root.  When these hooks are present can_use_open_tree_namespace()
@@ -1719,6 +1741,13 @@ container_init (void *args, char *notify_socket, int sync_socket, libcrun_error_
     }
 
   crun_set_output_handler (log_write_to_stderr, NULL);
+
+  if (def->process && def->process->cpu_affinity)
+    {
+      ret = libcrun_set_cpu_affinity_from_string (0, def->process->cpu_affinity->start_container, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
 
   if (def->process && def->process->no_new_privileges)
     {
@@ -2980,7 +3009,7 @@ set_scheduler (pid_t pid, runtime_spec_schema_config_schema *def, libcrun_error_
   if (UNLIKELY (ret < 0))
     return ret;
 
-  ret = libcrun_reset_cpu_affinity_mask (pid, err);
+  ret = libcrun_set_cpu_affinity_or_reset (pid, def->process && def->process->cpu_affinity ? def->process->cpu_affinity->create_container : NULL, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -3028,10 +3057,6 @@ terminal_setup (runtime_spec_schema_config_schema *def, libcrun_context_t *conte
       *terminal_fd = receive_fd_from_socket (socket_pair_0, err);
       if (UNLIKELY (*terminal_fd < 0))
         return -1;
-
-      ret = libcrun_clear_onlcr (*terminal_fd, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
 
       ret = libcrun_set_raw (0, orig_terminal, err);
       if (UNLIKELY (ret < 0))
@@ -3082,6 +3107,10 @@ libcrun_container_run_internal (libcrun_container_t *container, libcrun_context_
   const char *seccomp_bpf_data = find_annotation (container, "run.oci.seccomp_bpf_data");
   int cgroup_mode;
 
+  ret = get_inherited_fds (context->preserve_fds + 3, &container->config_fds, &container->config_fds_len, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
   if (! context->force_no_cgroup)
     {
       cgroup_mode = libcrun_get_cgroup_mode (err);
@@ -3090,6 +3119,13 @@ libcrun_container_run_internal (libcrun_container_t *container, libcrun_context_
 
       if (cgroup_mode != CGROUP_MODE_UNIFIED)
         libcrun_warning ("cgroup v1 is deprecated and will be removed in a future release.  Use cgroup v2");
+    }
+
+  if (def->process && def->process->cpu_affinity)
+    {
+      ret = libcrun_set_cpu_affinity_from_string (0, def->process->cpu_affinity->create_runtime, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
     }
 
   ret = setup_container_hooks_output (container, def, &container_args, &hooks_out_fd, &hooks_err_fd, err);
@@ -3326,6 +3362,8 @@ libcrun_container_run_internal (libcrun_container_t *container, libcrun_context_
       goto fail;
     }
 
+  close_config_fds (container);
+
   libcrun_debug ("Writing container status");
   ret = write_container_status (container, context, pid, cgroup_status, rootfs_mount_id, err);
   if (UNLIKELY (ret < 0))
@@ -3393,6 +3431,17 @@ fail:
 }
 
 static int
+check_hooks_timeout (hook **hooks, size_t len, const char *name, libcrun_error_t *err)
+{
+  size_t i;
+
+  for (i = 0; i < len; i++)
+    if (hooks[i]->timeout_present && hooks[i]->timeout < 0)
+      return crun_make_error (err, 0, "invalid config file, negative timeout for %s hook #%zu: `%s`", name, i, hooks[i]->path);
+  return 0;
+}
+
+static int
 check_config_file (runtime_spec_schema_config_schema *def, libcrun_context_t *context, libcrun_error_t *err)
 {
   if (UNLIKELY (def->linux == NULL))
@@ -3422,6 +3471,35 @@ check_config_file (runtime_spec_schema_config_schema *def, libcrun_context_t *co
       if (rootfs && strcmp (rootfs, "/") == 0)
         return crun_make_error (err, 0, "invalid rootfs: / is not allowed");
     }
+  if (def->hooks)
+    {
+      int ret;
+
+      ret = check_hooks_timeout ((hook **) def->hooks->prestart, def->hooks->prestart_len, "prestart", err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = check_hooks_timeout ((hook **) def->hooks->create_runtime, def->hooks->create_runtime_len, "createRuntime", err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = check_hooks_timeout ((hook **) def->hooks->create_container, def->hooks->create_container_len, "createContainer", err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = check_hooks_timeout ((hook **) def->hooks->start_container, def->hooks->start_container_len, "startContainer", err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = check_hooks_timeout ((hook **) def->hooks->poststart, def->hooks->poststart_len, "poststart", err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+
+      ret = check_hooks_timeout ((hook **) def->hooks->poststop, def->hooks->poststop_len, "poststop", err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
+
   return 0;
 }
 
@@ -4124,7 +4202,9 @@ exec_process_entrypoint (libcrun_context_t *context,
   container_uid = process->user ? process->user->uid : 0;
   container_gid = process->user ? process->user->gid : 0;
 
-  TEMP_FAILURE_RETRY (read (*pipefd1, &own_pid, sizeof (own_pid)));
+  ret = TEMP_FAILURE_RETRY (read (*pipefd1, &own_pid, sizeof (own_pid)));
+  if (UNLIKELY (ret != sizeof (own_pid)))
+    return crun_make_error (err, ret < 0 ? errno : 0, "read own pid");
 
   cwd = process->cwd ? process->cwd : "/";
   if (LIKELY (libcrun_safe_chdir (cwd, err) == 0))
@@ -4449,12 +4529,13 @@ libcrun_container_exec_with_options (libcrun_context_t *context, const char *id,
     }
 
   /* This must be done before we enter a user namespace.  If the process does
-     not specify any rlimits, use the ones from the container configuration.  */
+     not specify any rlimits, use the ones from the container configuration,
+     as long as the caller is allowed to set them.  */
   if (process->rlimits_len == 0 && container->container_def->process)
     ret = libcrun_set_rlimits (container->container_def->process->rlimits,
-                               container->container_def->process->rlimits_len, err);
+                               container->container_def->process->rlimits_len, true, err);
   else
-    ret = libcrun_set_rlimits (process->rlimits, process->rlimits_len, err);
+    ret = libcrun_set_rlimits (process->rlimits, process->rlimits_len, false, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -4462,21 +4543,28 @@ libcrun_container_exec_with_options (libcrun_context_t *context, const char *id,
   if (UNLIKELY (ret < 0))
     return ret;
 
-  ret = pipe2 (container_ret_status, O_CLOEXEC);
+  ret = socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, container_ret_status);
   if (UNLIKELY (ret < 0))
-    return crun_make_error (err, errno, "pipe");
+    return crun_make_error (err, errno, "socketpair");
   pipefd0 = container_ret_status[0];
   pipefd1 = container_ret_status[1];
 
   /* If the new process block doesn't specify a SELinux label, AppArmor profile, user,
-     I/O priority, scheduler or OOM score adjustment, then use the configuration from
-     the original config file.  */
+     I/O priority, scheduler, CPU affinity, OOM score adjustment or noNewPrivileges, then use the
+     configuration from the original config file.  */
   if (container->container_def->process)
     {
       if (process->io_priority == NULL && container->container_def->process->io_priority)
         {
           process->io_priority = clone_runtime_spec_schema_config_schema_process_io_priority (container->container_def->process->io_priority);
           if (process->io_priority == NULL)
+            OOM ();
+        }
+
+      if (process->cpu_affinity == NULL && process->exec_cpu_affinity == NULL && container->container_def->process->cpu_affinity)
+        {
+          process->cpu_affinity = clone_runtime_spec_schema_config_schema_process_cpu_affinity (container->container_def->process->cpu_affinity);
+          if (process->cpu_affinity == NULL)
             OOM ();
         }
 
@@ -4504,6 +4592,12 @@ libcrun_container_exec_with_options (libcrun_context_t *context, const char *id,
           process->user = clone_runtime_spec_schema_config_schema_process_user (container->container_def->process->user);
           if (process->user == NULL)
             OOM ();
+        }
+
+      if (! process->no_new_privileges_present && container->container_def->process->no_new_privileges)
+        {
+          process->no_new_privileges = true;
+          process->no_new_privileges_present = true;
         }
     }
 
@@ -4594,13 +4688,6 @@ libcrun_container_exec_with_options (libcrun_context_t *context, const char *id,
         }
       else
         {
-          ret = libcrun_clear_onlcr (terminal_fd, err);
-          if (UNLIKELY (ret < 0))
-            {
-              flush_fd_to_err (context, terminal_fd);
-              return ret;
-            }
-
           ret = libcrun_set_raw (0, &orig_terminal, err);
           if (UNLIKELY (ret < 0))
             {
@@ -4657,6 +4744,29 @@ libcrun_container_exec_with_options (libcrun_context_t *context, const char *id,
   return ret;
 }
 
+/* Take an exclusive lock on the state directory of the container, return the locked fd.  */
+static int
+lock_container_updates (const char *state_root, const char *id, libcrun_error_t *err)
+{
+  cleanup_free char *state_dir = NULL;
+  cleanup_close int dirfd = -1;
+  int ret;
+
+  ret = libcrun_get_state_directory (&state_dir, state_root, id, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  dirfd = open (state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (UNLIKELY (dirfd < 0))
+    return crun_make_error (err, errno, "open `%s`", state_dir);
+
+  ret = TEMP_FAILURE_RETRY (flock (dirfd, LOCK_EX));
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "flock `%s`", state_dir);
+
+  return get_and_reset (&dirfd);
+}
+
 int
 libcrun_container_update (libcrun_context_t *context, const char *id, const char *content, size_t len arg_unused,
                           libcrun_error_t *err)
@@ -4668,6 +4778,7 @@ libcrun_container_update (libcrun_context_t *context, const char *id, const char
   struct parser_context ctx = { 0, stderr };
   libcrun_container_status_t status = {};
   parser_error parser_err = NULL;
+  cleanup_close int dirfd = -1;
   json_object *doc = NULL;
   int ret;
 
@@ -4713,6 +4824,14 @@ libcrun_container_update (libcrun_context_t *context, const char *id, const char
                                                               err);
       if (UNLIKELY (ret < 0))
         goto cleanup;
+    }
+
+  /* The device rules can be read and written back by libcrun_container_add_device_rules.  */
+  dirfd = lock_container_updates (state_root, id, err);
+  if (UNLIKELY (dirfd < 0))
+    {
+      ret = dirfd;
+      goto cleanup;
     }
 
   ret = libcrun_linux_container_update (&status, state_root, resources, err);
@@ -4801,6 +4920,137 @@ libcrun_container_update_from_values (libcrun_context_t *context, const char *id
 
   json_gen_free (gen);
 
+  return ret;
+}
+
+static int
+parse_device_number (const char *s, int64_t *value, libcrun_error_t *err)
+{
+  unsigned long long v;
+  char *end;
+
+  if (s[0] < '0' || s[0] > '9')
+    return crun_make_error (err, 0, "invalid device number `%s`", s);
+
+  errno = 0;
+  v = strtoull (s, &end, 10);
+  if (*end != '\0' || errno != 0 || v > INT_MAX)
+    return crun_make_error (err, 0, "invalid device number `%s`", s);
+
+  *value = (int64_t) v;
+  return 0;
+}
+
+/* Parse a rule in the format "TYPE MAJOR:MINOR [ACCESS]".  */
+static int
+parse_device_rule (const struct libcrun_device_rule_s *rule, runtime_spec_schema_defs_linux_device_cgroup **out,
+                   libcrun_error_t *err)
+{
+  cleanup_free runtime_spec_schema_defs_linux_device_cgroup *dev = NULL;
+  cleanup_free char *copy = NULL;
+  char *type, *numbers, *access, *minor, *saveptr = NULL;
+  const char *it;
+  int ret;
+
+  if (rule->rule == NULL)
+    return crun_make_error (err, 0, "invalid device rule");
+
+  copy = xstrdup (rule->rule);
+  type = strtok_r (copy, " \t", &saveptr);
+  numbers = type ? strtok_r (NULL, " \t", &saveptr) : NULL;
+  access = numbers ? strtok_r (NULL, " \t", &saveptr) : NULL;
+  if (numbers == NULL || (access && strtok_r (NULL, " \t", &saveptr)))
+    return crun_make_error (err, 0, "invalid device rule `%s`: expected `TYPE MAJOR:MINOR [ACCESS]`", rule->rule);
+
+  if (strlen (type) != 1 || strchr ("abc", type[0]) == NULL)
+    return crun_make_error (err, 0, "invalid device rule `%s`: the type must be `a`, `b` or `c`", rule->rule);
+
+  minor = strchr (numbers, ':');
+  if (minor == NULL)
+    return crun_make_error (err, 0, "invalid device rule `%s`: expected `MAJOR:MINOR`", rule->rule);
+  *minor++ = '\0';
+
+  if (access == NULL)
+    access = "rwm";
+  if (access[0] == '\0')
+    return crun_make_error (err, 0, "invalid device rule `%s`: invalid access `%s`", rule->rule, access);
+  for (it = access; *it; it++)
+    if (strchr ("rwm", *it) == NULL || strchr (it + 1, *it) != NULL)
+      return crun_make_error (err, 0, "invalid device rule `%s`: invalid access `%s`", rule->rule, access);
+
+  dev = xmalloc0 (sizeof (*dev));
+
+  if (strcmp (numbers, "*") != 0)
+    {
+      ret = parse_device_number (numbers, &dev->major, err);
+      if (UNLIKELY (ret < 0))
+        return crun_error_wrap (err, "invalid device rule `%s`", rule->rule);
+      dev->major_present = 1;
+    }
+
+  if (strcmp (minor, "*") != 0)
+    {
+      ret = parse_device_number (minor, &dev->minor, err);
+      if (UNLIKELY (ret < 0))
+        return crun_error_wrap (err, "invalid device rule `%s`", rule->rule);
+      dev->minor_present = 1;
+    }
+
+  if (type[0] == 'a' && (dev->major_present || dev->minor_present))
+    return crun_make_error (err, 0, "invalid device rule `%s`: the type `a` requires `*:*`", rule->rule);
+
+  dev->allow = rule->allow;
+  dev->allow_present = 1;
+  dev->type = xstrdup (type);
+  dev->access = xstrdup (access);
+
+  *out = dev;
+  dev = NULL;
+  return 0;
+}
+
+int
+libcrun_container_add_device_rules (libcrun_context_t *context, const char *id,
+                                    const struct libcrun_device_rule_s *rules, size_t len, libcrun_error_t *err)
+{
+  cleanup_cgroup_status struct libcrun_cgroup_status *cgroup_status = NULL;
+  runtime_spec_schema_defs_linux_device_cgroup **devs = NULL;
+  const char *state_root = context->state_root;
+  libcrun_container_status_t status = {};
+  cleanup_close int dirfd = -1;
+  size_t i;
+  int ret;
+
+  devs = xmalloc0 ((len + 1) * sizeof (*devs));
+  for (i = 0; i < len; i++)
+    {
+      ret = parse_device_rule (&rules[i], &devs[i], err);
+      if (UNLIKELY (ret < 0))
+        goto exit;
+    }
+
+  ret = libcrun_read_container_status (&status, state_root, id, err);
+  if (UNLIKELY (ret < 0))
+    goto exit;
+
+  /* The rules are read and written back, serialize the updates of the same container.  */
+  dirfd = lock_container_updates (state_root, id, err);
+  if (UNLIKELY (dirfd < 0))
+    {
+      ret = dirfd;
+      goto exit;
+    }
+
+  cgroup_status = libcrun_cgroup_make_status (&status);
+
+  ret = libcrun_cgroup_add_device_rules (cgroup_status, devs, len, err);
+
+exit:
+  for (i = 0; i < len; i++)
+    if (devs[i])
+      free_runtime_spec_schema_defs_linux_device_cgroup (devs[i]);
+  free (devs);
+  libcrun_free_container_status (&status);
   return ret;
 }
 

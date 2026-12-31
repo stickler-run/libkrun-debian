@@ -67,6 +67,9 @@ def test_no_mount_namespace():
     """Test a container without a mount namespace."""
     if is_rootless():
         return (77, "requires root")
+    # Without statx(STATX_MNT_ID), the mounts are left behind.
+    if not kernel_version_at_least(5, 8):
+        return (77, "requires Linux 5.8")
 
     conf = base_config()
     add_all_namespaces(conf)
@@ -344,6 +347,34 @@ def test_time_namespace():
         return -1
 
 
+def test_time_namespace_without_pid_namespace():
+    """A time namespace must not bring a PID namespace the config did not ask for."""
+
+    if not os.path.exists('/proc/self/ns/time'):
+        return (77, "time namespace not supported")
+    if is_rootless():
+        return (77, "requires root")
+
+    conf = base_config()
+    add_all_namespaces(conf, pidns=False, time=True)
+    conf['process']['args'] = ['/init', 'readlink', '/proc/self/ns/pid']
+
+    try:
+        out, _ = run_and_get_output(conf)
+    except subprocess.CalledProcessError as e:
+        output = e.output.decode('utf-8', errors='ignore') if e.output else ''
+        if is_nested_namespace_error(output):
+            return (77, "time namespace not available")
+        logger.info("test failed: %s", e)
+        return -1
+
+    host = os.readlink('/proc/self/ns/pid')
+    if out.strip() != host:
+        logger.info("container PID namespace %s, expected the caller's %s", out.strip(), host)
+        return -1
+    return 0
+
+
 def test_setgroups_deny():
     """Test setgroups deny with user namespace."""
 
@@ -454,6 +485,31 @@ def test_namespace_path_sharing():
         return 0
 
 
+def test_namespace_path_proc_self_fd():
+    """Test joining a namespace passed as an inherited fd, /proc/self/fd/N."""
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'readlink', '/proc/self/ns/net']
+
+    ns_fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+    try:
+        os.set_inheritable(ns_fd, True)
+        for ns in conf['linux']['namespaces']:
+            if ns['type'] == 'network':
+                ns['path'] = '/proc/self/fd/%d' % ns_fd
+        out, _ = run_and_get_output(conf, hide_stderr=True)
+    finally:
+        os.close(ns_fd)
+
+    if os.readlink("/proc/self/ns/net") not in out:
+        logger.info("unexpected output: %s", out)
+        return -1
+    return 0
+
+
 def test_hostname_without_uts_namespace():
     """Test that setting hostname without UTS namespace fails."""
 
@@ -562,9 +618,11 @@ all_tests = {
     "user-namespace-mappings": test_user_namespace_mappings,
     "user-namespace-root": test_user_namespace_root_in_container,
     "time-namespace": test_time_namespace,
+    "time-namespace-without-pid-namespace": test_time_namespace_without_pid_namespace,
     "setgroups-deny": test_setgroups_deny,
     "multiple-uid-mappings": test_multiple_uid_mappings,
     "namespace-path-sharing": test_namespace_path_sharing,
+    "namespace-path-proc-self-fd": test_namespace_path_proc_self_fd,
     "hostname-without-uts": test_hostname_without_uts_namespace,
     "domainname-with-uts": test_domainname_with_uts_namespace,
     "join-namespaces-mount-without-type": test_join_namespaces_mount_without_type,

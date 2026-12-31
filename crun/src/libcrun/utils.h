@@ -218,6 +218,14 @@ close_and_reset (int *fd)
   return ret;
 }
 
+static inline int
+get_and_reset (int *old)
+{
+  int tmp = *old;
+  *old = -1;
+  return tmp;
+}
+
 static inline char *
 xstrdup (const char *str)
 {
@@ -359,6 +367,8 @@ int run_process_with_stdin_timeout_envp (char *path, char **args, const char *cw
 
 int mark_or_close_fds_ge_than (libcrun_container_t *container, int n, bool close_now, libcrun_error_t *err);
 
+int get_inherited_fds (int n, int **fds, size_t *len, libcrun_error_t *err);
+
 void get_current_timestamp (char *out, size_t len);
 
 int set_blocking_fd (int fd, bool blocking, libcrun_error_t *err);
@@ -395,7 +405,7 @@ has_dir_prefix (const char *str, const char *prefix)
 
 int find_executable (char **exec_path, const char *executable_path, const char *cwd, libcrun_error_t *err);
 
-int copy_recursive_fd_to_fd (int srcfd, int destfd, const char *srcname, const char *destname, libcrun_error_t *err);
+int copy_recursive_fd_to_fd (int procfd, int srcfd, int destfd, const char *srcname, const char *destname, libcrun_error_t *err);
 
 int set_home_env (uid_t uid);
 

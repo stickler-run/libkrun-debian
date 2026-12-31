@@ -209,6 +209,28 @@ runtime_spec_schema_config_schema_process_rlimits_element *make_runtime_spec_sch
 
 typedef struct
 {
+  char *create_runtime;
+
+  char *create_container;
+
+  char *start_container;
+
+  char *exec_runtime;
+
+  char *exec_container;
+
+  json_object *_residual;
+} runtime_spec_schema_config_schema_process_cpu_affinity;
+
+void free_runtime_spec_schema_config_schema_process_cpu_affinity (runtime_spec_schema_config_schema_process_cpu_affinity *ptr);
+
+runtime_spec_schema_config_schema_process_cpu_affinity *clone_runtime_spec_schema_config_schema_process_cpu_affinity (runtime_spec_schema_config_schema_process_cpu_affinity *src);
+runtime_spec_schema_config_schema_process_cpu_affinity *make_runtime_spec_schema_config_schema_process_cpu_affinity (json_object *tree, const struct parser_context *ctx, parser_error *err);
+
+json_gen_status gen_runtime_spec_schema_config_schema_process_cpu_affinity (json_gen_ctx *g, const runtime_spec_schema_config_schema_process_cpu_affinity *ptr, const struct parser_context *ctx, parser_error *err);
+
+typedef struct
+{
   char *initial;
 
   char *final;
@@ -257,6 +279,8 @@ typedef struct
 
   runtime_spec_schema_config_schema_process_rlimits_element **rlimits;
   size_t rlimits_len;
+
+  runtime_spec_schema_config_schema_process_cpu_affinity *cpu_affinity;
 
   runtime_spec_schema_config_schema_process_exec_cpu_affinity *exec_cpu_affinity;
 

@@ -301,14 +301,6 @@ static struct linux_namespace_s namespaces[] = { { "mount", "mnt", CLONE_NEWNS }
                                                  { "time", "time", CLONE_NEWTIME },
                                                  { NULL, NULL, 0 } };
 
-static int
-get_and_reset (int *old)
-{
-  int tmp = *old;
-  *old = -1;
-  return tmp;
-}
-
 int
 libcrun_find_namespace (const char *name)
 {
@@ -456,6 +448,11 @@ get_bind_mount (int dirfd, const char *src, bool recursive, bool rdonly, bool no
                                         | (nofollow ? AT_SYMLINK_NOFOLLOW : 0));
   if (UNLIKELY (open_tree_fd < 0))
     return crun_make_error (err, errno, "open_tree `%s`", src);
+
+  /* Do not call mount_setattr(2) when there is nothing to change: it is
+     not available before Linux 5.12.  */
+  if (! rdonly && propagation == 0)
+    return get_and_reset (&open_tree_fd);
 
   ret = syscall_mount_setattr (open_tree_fd, "", AT_EMPTY_PATH | recursive_flag, &attr);
   if (UNLIKELY (ret < 0))
@@ -1098,6 +1095,111 @@ open_mount_target (libcrun_container_t *container, const char *target_rel, libcr
   return safe_openat (rootfsfd, rootfs, target_rel, O_PATH | O_CLOEXEC, 0, err);
 }
 
+/* Open the topmost mount on the directory TARGETFD refers to, without
+   resolving its path again.  ".." at the root of a lookup stays on the same
+   directory, but it enters whatever is mounted there.  */
+static int
+open_mount_over_dir (int targetfd, const char *target, libcrun_error_t *err)
+{
+  cleanup_close int rootfd = -1;
+  cleanup_close int cwdfd = -1;
+  cleanup_close int fd = -1;
+  int saved_errno;
+
+  fd = syscall_openat2 (targetfd, "..", O_PATH | O_DIRECTORY | O_CLOEXEC, 0, RESOLVE_IN_ROOT);
+  if (LIKELY (fd >= 0))
+    return get_and_reset (&fd);
+
+  /* openat2 might be missing, or fail with EAGAIN because of a concurrent
+     rename.  Achieve the same with chroot.  */
+  rootfd = open ("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (UNLIKELY (rootfd < 0))
+    return crun_make_error (err, errno, "open `/`");
+
+  cwdfd = open (".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (UNLIKELY (cwdfd < 0))
+    return crun_make_error (err, errno, "open current directory");
+
+  if (UNLIKELY (fchdir (targetfd) < 0))
+    return crun_make_error (err, errno, "fchdir `%s`", target);
+
+  if (UNLIKELY (chroot (".") < 0))
+    {
+      saved_errno = errno;
+      if (UNLIKELY (fchdir (cwdfd) < 0))
+        return crun_make_error (err, errno, "restore the current directory");
+      return crun_make_error (err, saved_errno, "chroot `%s`", target);
+    }
+
+  fd = open ("/..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  saved_errno = errno;
+
+  if (UNLIKELY (fchdir (rootfd) < 0 || chroot (".") < 0 || fchdir (cwdfd) < 0))
+    return crun_make_error (err, errno, "restore the root directory");
+
+  if (UNLIKELY (fd < 0))
+    return crun_make_error (err, saved_errno, "open mount on `%s`", target);
+
+  return get_and_reset (&fd);
+}
+
+static int get_procfd (struct private_data_s *data, libcrun_error_t *err);
+
+static int
+read_fd_path (libcrun_container_t *container, int fd, char **out, libcrun_error_t *err)
+{
+  proc_fd_path_t fd_path;
+  int procfd;
+
+  procfd = get_procfd (get_private_data (container), err);
+  if (UNLIKELY (procfd < 0))
+    return procfd;
+
+  get_self_fd_path (fd_path, fd);
+  return safe_readlinkat (procfd, fd_path, out, 0, err);
+}
+
+/* Open what was just mounted on TARGETFD.  */
+static int
+reopen_mount_target (libcrun_container_t *container, int targetfd, const char *target, libcrun_error_t *err)
+{
+  cleanup_free char *expected_path = NULL;
+  cleanup_free char *path = NULL;
+  cleanup_close int fd = -1;
+  struct stat st;
+  int ret;
+
+  if (targetfd < 0)
+    return open_mount_target (container, target, err);
+
+  if (UNLIKELY (fstat (targetfd, &st) < 0))
+    return crun_make_error (err, errno, "fstat `%s`", target);
+
+  if (S_ISDIR (st.st_mode))
+    return open_mount_over_dir (targetfd, target, err);
+
+  /* There is no way to get from a file to what is mounted on it, other than
+     looking it up by name.  Comparing the paths catches a lookup that led
+     elsewhere, but a concurrent rename can still defeat it.  This is only
+     reached when open_tree(2) or move_mount(2) is not usable.  */
+  fd = open_mount_target (container, target, err);
+  if (UNLIKELY (fd < 0))
+    return fd;
+
+  ret = read_fd_path (container, targetfd, &expected_path, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = read_fd_path (container, fd, &path, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  if (UNLIKELY (strcmp (path, expected_path) != 0))
+    return crun_make_error (err, 0, "mount target `%s` was moved while it was being opened", target);
+
+  return get_and_reset (&fd);
+}
+
 /* Attempt to open a mount of the specified type.  */
 static int
 fsopen_mount (const char *type, const char *source_name, const char *labeltype, const char *label, const char *data)
@@ -1338,6 +1440,25 @@ is_empty_ro_tmpfs (int fd)
   return sfs.f_type == TMPFS_MAGIC && (sfs.f_flags & ST_RDONLY) && sfs.f_files == 1;
 }
 
+/* Mount a tmpfs that can hold nothing but its root.  */
+static int
+mount_empty_tmpfs (libcrun_container_t *container, int targetfd, const char *target, unsigned long mountflags,
+                   int extra_flags, libcrun_error_t *err)
+{
+  int ret;
+
+  ret = do_mount (container, "tmpfs", targetfd, target, "tmpfs", mountflags, "nr_blocks=1,nr_inodes=1",
+                  extra_flags, err);
+  if (LIKELY (ret == 0) || crun_error_get_errno (err) != EINVAL)
+    return ret;
+
+  /* The Ubuntu 20.04 (Focal) 5.4 kernel carries a patch to mm/shmem.c
+     that rejects nr_inodes < 2.  */
+  crun_error_release (err);
+  return do_mount (container, "tmpfs", targetfd, target, "tmpfs", mountflags, "nr_blocks=1,nr_inodes=2",
+                   extra_flags, err);
+}
+
 static int
 mount_masked_dir (libcrun_container_t *container, int pathfd, const char *rel_path, libcrun_error_t *err)
 {
@@ -1405,8 +1526,7 @@ mount_masked_dir (libcrun_container_t *container, int pathfd, const char *rel_pa
 
 fallback_to_tmpfs:
   libcrun_debug ("using tmpfs fallback for %s", rel_path);
-  ret = do_mount (container, "tmpfs", pathfd, rel_path, "tmpfs", MS_RDONLY, "nr_blocks=1,nr_inodes=1",
-                  LABEL_MOUNT | MOUNT_NO_DEFERRED_REMOUNT, err);
+  ret = mount_empty_tmpfs (container, pathfd, rel_path, MS_RDONLY, LABEL_MOUNT | MOUNT_NO_DEFERRED_REMOUNT, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -1615,6 +1735,185 @@ diagnose_mount_failure (int ret, libcrun_error_t *err, libcrun_container_t *cont
   return ret;
 }
 
+/* Undo the octal escapes of a path in /proc/self/mountinfo, in place.  */
+static void
+unescape_mountinfo_path (char *path)
+{
+  char *in, *out;
+
+  for (in = out = path; *in; out++)
+    {
+      if (in[0] == '\\' && in[1] >= '0' && in[1] <= '3' && in[2] >= '0' && in[2] <= '7' && in[3] >= '0' && in[3] <= '7')
+        {
+          *out = (char) (((in[1] - '0') << 6) | ((in[2] - '0') << 3) | (in[3] - '0'));
+          in += 4;
+        }
+      else
+        *out = *in++;
+    }
+  *out = '\0';
+}
+
+/* If PATH is DIR, or is below it, return the part of PATH that follows DIR,
+   otherwise NULL.  */
+static const char *
+path_below (const char *dir, const char *path)
+{
+  size_t len = strlen (dir);
+
+  while (len > 0 && dir[len - 1] == '/')
+    len--;
+  if (strncmp (path, dir, len) != 0)
+    return NULL;
+  path += len;
+  if (*path != '\0' && *path != '/')
+    return NULL;
+  while (*path == '/')
+    path++;
+  return path;
+}
+
+/* Tell if the mount I is below the mount ANCESTOR, given the index of the
+   parent of each of the N mounts, or -1 if it is not known.  */
+static bool
+mount_is_below (const ssize_t *parent_idx, size_t n, size_t i, size_t ancestor)
+{
+  size_t steps;
+
+  for (steps = 0; steps < n && parent_idx[i] >= 0; steps++)
+    {
+      i = parent_idx[i];
+      if (i == ancestor)
+        return true;
+    }
+  return false;
+}
+
+/* Make read-only all the mounts below the mount TOPFD is the root of,
+   mounted at TARGET.  This is what mount_setattr(2) with AT_RECURSIVE does,
+   but that is not available before Linux 5.12.  */
+static int
+make_submounts_readonly (libcrun_container_t *container, int topfd, const char *target, libcrun_error_t *err)
+{
+  cleanup_free char *buffer = NULL;
+  cleanup_free char *top_point = NULL;
+  cleanup_free int *ids = NULL;
+  cleanup_free int *parents = NULL;
+  cleanup_free char **points = NULL;
+  cleanup_free ssize_t *parent_idx = NULL;
+  size_t i, j, n = 0, allocated = 0;
+  char *line, *saveptr = NULL;
+  ssize_t top = -1;
+  char path[64];
+  int procfd;
+  int ret;
+
+  procfd = get_procfd (get_private_data (container), err);
+  if (UNLIKELY (procfd < 0))
+    return procfd;
+
+  /* The mounts are found by their mount points, as the mount ID of a file
+     descriptor is in /proc/self/fdinfo, which, on the kernels that need
+     this, cannot be read when root is not mapped in the user namespace.  */
+  snprintf (path, sizeof (path), "self/fd/%d", topfd);
+  ret = safe_readlinkat (procfd, path, &top_point, 0, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  ret = read_all_file_at (procfd, "self/mountinfo", &buffer, NULL, err);
+  if (UNLIKELY (ret < 0))
+    return ret;
+
+  for (line = strtok_r (buffer, "\n", &saveptr); line; line = strtok_r (NULL, "\n", &saveptr))
+    {
+      char *field_saveptr = NULL;
+      char *fields[5];
+      size_t f;
+
+      for (f = 0; f < 5; f++)
+        {
+          fields[f] = strtok_r (f == 0 ? line : NULL, " ", &field_saveptr);
+          if (fields[f] == NULL)
+            break;
+        }
+      if (f < 5)
+        continue;
+
+      if (n == allocated)
+        {
+          allocated = allocated ? allocated * 2 : 64;
+          ids = xrealloc (ids, allocated * sizeof (*ids));
+          parents = xrealloc (parents, allocated * sizeof (*parents));
+          points = xrealloc (points, allocated * sizeof (*points));
+        }
+
+      ids[n] = (int) strtol (fields[0], NULL, 10);
+      parents[n] = (int) strtol (fields[1], NULL, 10);
+      points[n] = fields[4];
+      unescape_mountinfo_path (points[n]);
+      /* Of the mounts with the same mount point, the last one covers the
+         others.  */
+      if (strcmp (points[n], top_point) == 0)
+        top = n;
+      n++;
+    }
+
+  if (UNLIKELY (top < 0))
+    return crun_make_error (err, 0, "cannot find the mount of `%s`", target);
+
+  parent_idx = xmalloc (n * sizeof (*parent_idx));
+  for (i = 0; i < n; i++)
+    {
+      parent_idx[i] = -1;
+      for (j = 0; j < n; j++)
+        if (j != i && ids[j] == parents[i])
+          {
+            parent_idx[i] = j;
+            break;
+          }
+    }
+
+  for (i = 0; i < n; i++)
+    {
+      cleanup_close int fd = -1;
+      bool covered = false;
+      const char *rel;
+
+      if (! mount_is_below (parent_idx, n, i, top))
+        continue;
+
+      rel = path_below (top_point, points[i]);
+      if (rel == NULL || *rel == '\0')
+        continue;
+
+      /* A mount is not reachable when a mount that is not one of its
+         parents is mounted on its mount point, or above it.  The container
+         cannot use such a mount either.  */
+      for (j = 0; j < n && ! covered; j++)
+        covered = j != i && mount_is_below (parent_idx, n, j, top) && path_below (points[j], points[i])
+                  && ! mount_is_below (parent_idx, n, i, j);
+      if (covered)
+        continue;
+
+      fd = openat (topfd, rel, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0)
+        {
+          /* If the mount point cannot be reached here, with all the
+             capabilities in the user namespace, the container cannot
+             reach it either.  */
+          if (errno == ENOENT || errno == EACCES)
+            continue;
+          return crun_make_error (err, errno, "open `%s`", points[i]);
+        }
+
+      ret = do_remount (container, fd, points[i], MS_REMOUNT | MS_BIND | MS_RDONLY, NULL, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
+
+  return 0;
+}
+
 /* When creating a fresh sysfs mount fails inside a user namespace, fall back to
    bind mounting the host /sys.  Returns 0 when the fallback handled the mount,
    > 0 when it does not apply (the caller must report the original failure),
@@ -1656,55 +1955,41 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
       mountfd = get_bind_mount (AT_FDCWD, "/sys", true, true, false, MS_PRIVATE, err);
     }
 
-  if (cgroup_mount == NULL)
+  if (mountfd >= 0)
     {
-      if (mountfd >= 0)
+      ret = fs_move_mount_to (mountfd, targetfd, NULL);
+      if (UNLIKELY (ret < 0))
+        return crun_make_error (err, errno, "move mount `/sys` to `%s`", real_target);
+
+      sysfd = get_and_reset (&mountfd);
+    }
+  else
+    {
+      /* mount_setattr(2) is not available before Linux 5.12: bind mount
+         /sys by path, and make the mounts below it read-only one by one.  */
+      crun_error_release (err);
+      if (sys_old_root_fd >= 0)
         {
-          ret = fs_move_mount_to (mountfd, targetfd, NULL);
-          if (UNLIKELY (ret < 0))
-            return crun_make_error (err, errno, "move mount `/sys` to `%s`", real_target);
+          cleanup_free char *sys_path = NULL;
+          proc_fd_path_t sys_root_path;
+
+          get_proc_self_fd_path (sys_root_path, sys_old_root_fd);
+          xasprintf (&sys_path, "%s/sys", sys_root_path);
+          ret = mount (sys_path, real_target, NULL, MS_BIND | MS_REC, NULL);
         }
       else
-        {
-          crun_error_release (err);
-          if (sys_old_root_fd >= 0)
-            {
-              cleanup_free char *sys_path = NULL;
-              proc_fd_path_t sys_root_path;
+        ret = mount ("/sys", real_target, NULL, MS_BIND | MS_REC, NULL);
+      if (UNLIKELY (ret < 0))
+        return crun_make_error (err, errno, "bind mount `/sys` from the host");
 
-              get_proc_self_fd_path (sys_root_path, sys_old_root_fd);
-              xasprintf (&sys_path, "%s/sys", sys_root_path);
-              ret = mount (sys_path, real_target, NULL, MS_BIND | MS_REC, NULL);
-            }
-          else
-            ret = mount ("/sys", real_target, NULL, MS_BIND | MS_REC, NULL);
-          if (UNLIKELY (ret < 0))
-            return crun_make_error (err, errno, "bind mount `/sys` from the host");
-        }
-
-      sysfd = open_mount_target (container, target, err);
+      sysfd = reopen_mount_target (container, targetfd, target, err);
       if (UNLIKELY (sysfd < 0))
         return sysfd;
 
-      ret = do_remount (container, sysfd, target,
-                        MS_REMOUNT | MS_BIND | (mountflags & ~ALL_PROPAGATIONS),
-                        NULL, err);
+      ret = make_submounts_readonly (container, sysfd, target, err);
       if (UNLIKELY (ret < 0))
         return ret;
-
-      return do_masked_or_readonly_path (container, "/sys/fs/cgroup", true, false, err);
     }
-
-  if (UNLIKELY (mountfd < 0))
-    return mountfd;
-
-  ret = fs_move_mount_to (mountfd, targetfd, NULL);
-  if (UNLIKELY (ret < 0))
-    return crun_make_error (err, errno, "move mount to `%s`", real_target);
-
-  sysfd = open_mount_target (container, target, err);
-  if (UNLIKELY (sysfd < 0))
-    return sysfd;
 
   ret = do_remount (container, sysfd, target,
                     MS_REMOUNT | MS_BIND | (mountflags & ~ALL_PROPAGATIONS),
@@ -1712,7 +1997,7 @@ sysfs_userns_fallback (libcrun_container_t *container, const char *target,
   if (UNLIKELY (ret < 0))
     return ret;
 
-  if (mount_option_exists (cgroup_mount, "ro") || mount_option_exists (cgroup_mount, "rro"))
+  if (cgroup_mount == NULL || mount_option_exists (cgroup_mount, "ro") || mount_option_exists (cgroup_mount, "rro"))
     {
       ret = do_masked_or_readonly_path (container, "/sys/fs/cgroup", true, false, err);
       if (UNLIKELY (ret < 0))
@@ -1847,16 +2132,20 @@ schedule_or_do_remount (libcrun_container_t *container, int *fd, int targetfd,
   return 0;
 }
 
+/* If MOUNTFD is not NULL, on success it is set to a new reference to the
+   mount, which the caller must close, or left untouched if there is none.
+   It is not modified on errors.  */
 static int
-do_mount (libcrun_container_t *container, const char *source, int targetfd,
-          const char *target, const char *fstype, unsigned long mountflags, const void *data,
-          int extra_flags, libcrun_error_t *err)
+do_mount_get_fd (libcrun_container_t *container, const char *source, int targetfd,
+                 const char *target, const char *fstype, unsigned long mountflags, const void *data,
+                 int extra_flags, int *mountfd, libcrun_error_t *err)
 {
   cleanup_free char *data_with_label = NULL;
   const char *data_without_label = data;
   proc_fd_path_t target_buffer;
   const char *context_type = NULL;
   cleanup_close int ms_move_fd = -1;
+  cleanup_close int mountfd_ref = -1;
   const char *real_target = target;
   bool single_instance = false;
   bool needs_remount = false;
@@ -1898,8 +2187,8 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
         return crun_make_error (err, errno, "move mount `%s` to `%s`", source, target);
       mountflags &= ~MS_MOVE;
 
-      /* We need to reopen the path as the previous targetfd is underneath the new mountpoint.  */
-      ms_move_fd = open_mount_target (container, target, err);
+      /* We need to reopen the target as the previous targetfd is underneath the new mountpoint.  */
+      ms_move_fd = reopen_mount_target (container, targetfd, target, err);
       if (UNLIKELY (ms_move_fd < 0))
         return ms_move_fd;
       targetfd = ms_move_fd;
@@ -1937,12 +2226,16 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
                 ret = fs_move_mount_to (bindfd, targetfd, NULL);
               if (ret < 0)
                 crun_error_release (&tmp_err);
+              else
+                fd = get_and_reset (&bindfd);
             }
           else
             {
               cleanup_close int newfs = fsopen_mount (fstype, source, context_type, label, data_without_label);
               if (newfs >= 0)
                 ret = fs_move_mount_to (newfs, targetfd, NULL);
+              if (ret == 0)
+                fd = get_and_reset (&newfs);
             }
         }
 
@@ -1983,10 +2276,14 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
 
       if (targetfd >= 0)
         {
-          /* We need to reopen the path as the previous targetfd is underneath the new mountpoint.  */
-          fd = open_mount_target (container, target, err);
-          if (UNLIKELY (fd < 0))
-            return fd;
+          /* The previous targetfd is underneath the new mountpoint.  Without a
+             fd for the mount itself, we need to open what is on top of it.  */
+          if (fd < 0)
+            {
+              fd = reopen_mount_target (container, targetfd, target, err);
+              if (UNLIKELY (fd < 0))
+                return fd;
+            }
 
           /* We are replacing the rootfs, reopen it.  */
           if (is_empty_string (target))
@@ -2028,6 +2325,15 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
       needs_remount = true;
     }
 
+  /* A deferred remount takes ownership of fd, so keep a separate reference
+     for the caller.  */
+  if (mountfd && fd >= 0)
+    {
+      mountfd_ref = fcntl (fd, F_DUPFD_CLOEXEC, 0);
+      if (UNLIKELY (mountfd_ref < 0))
+        return crun_make_error (err, errno, "dup mount fd for `%s`", target);
+    }
+
   if (needs_remount && ! (extra_flags & MOUNT_NO_REMOUNT))
     {
       ret = schedule_or_do_remount (container, &fd, targetfd, target,
@@ -2036,7 +2342,18 @@ do_mount (libcrun_container_t *container, const char *source, int targetfd,
         return ret;
     }
 
+  if (mountfd_ref >= 0)
+    *mountfd = get_and_reset (&mountfd_ref);
+
   return ret;
+}
+
+static int
+do_mount (libcrun_container_t *container, const char *source, int targetfd,
+          const char *target, const char *fstype, unsigned long mountflags, const void *data,
+          int extra_flags, libcrun_error_t *err)
+{
+  return do_mount_get_fd (container, source, targetfd, target, fstype, mountflags, data, extra_flags, NULL, err);
 }
 
 static void
@@ -2088,7 +2405,7 @@ do_mount_cgroup_v2 (libcrun_container_t *container, int targetfd, const char *ta
               /* If we got EBUSY it means the cgroup file system is already mounted at the targetfd and we
                  cannot stack another one on top of it.  Attempt mounting a tmpfs below the cgroup mount.  */
 
-              ret = do_mount (container, "tmpfs", targetfd, target, "tmpfs", MS_PRIVATE, "nr_blocks=1,nr_inodes=1", LABEL_NONE, err);
+              ret = mount_empty_tmpfs (container, targetfd, target, MS_PRIVATE, LABEL_NONE, err);
               if (LIKELY (ret == 0))
                 {
                   ret = do_mount (container, "cgroup2", targetfd, target, "cgroup2", mountflags, data,
@@ -2130,14 +2447,13 @@ do_mount_cgroup_systemd_v1 (libcrun_container_t *container, const char *source, 
 
   mountflags = mountflags & ~MS_BIND;
 
-  ret = do_mount (container, source, targetfd, target, "tmpfs", mountflags, "size=1024k", LABEL_NONE, err);
+  /* Get a reference to the newly created cgroup directory.  */
+  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags, "size=1024k", LABEL_NONE,
+                         &tmpfsdirfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
-
-  /* Get a reference to the newly created cgroup directory.  */
-  tmpfsdirfd = open_mount_target (container, target, err);
   if (UNLIKELY (tmpfsdirfd < 0))
-    return tmpfsdirfd;
+    return crun_make_error (err, 0, "internal error: no fd for the cgroup mount `%s`", target);
   targetfd = tmpfsdirfd;
 
   ret = mkdirat (targetfd, subsystem, 0755);
@@ -2166,14 +2482,12 @@ do_mount_cgroup_v1 (libcrun_container_t *container, const char *source, int targ
   cleanup_close int tmpfsdirfd = -1;
   char *saveptr = NULL;
 
-  ret = do_mount (container, source, targetfd, target, "tmpfs", mountflags & ~MS_RDONLY, "size=1024k", LABEL_MOUNT,
-                  err);
+  ret = do_mount_get_fd (container, source, targetfd, target, "tmpfs", mountflags & ~MS_RDONLY, "size=1024k",
+                         LABEL_MOUNT, &tmpfsdirfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
-
-  tmpfsdirfd = open_mount_target (container, target, err);
   if (UNLIKELY (tmpfsdirfd < 0))
-    return tmpfsdirfd;
+    return crun_make_error (err, 0, "internal error: no fd for the cgroup mount `%s`", target);
   targetfd = tmpfsdirfd;
 
   {
@@ -2284,6 +2598,16 @@ do_mount_cgroup_v1 (libcrun_container_t *container, const char *source, int targ
   ret = libcrun_cgroups_create_symlinks (targetfd, err);
   if (UNLIKELY (ret < 0))
     return ret;
+
+  if (mountflags & MS_RDONLY)
+    {
+      cleanup_close int fd = -1;
+
+      ret = schedule_or_do_remount (container, &fd, targetfd, target, false, mountflags, NULL,
+                                    MOUNT_NO_DEFERRED_REMOUNT, err);
+      if (UNLIKELY (ret < 0))
+        return ret;
+    }
 
   return 0;
 }
@@ -2488,6 +2812,28 @@ libcrun_create_dev (libcrun_container_t *container, int devfd, int srcfd,
               if (LIKELY (ret >= 0))
                 return 0;
             }
+          else if (crun_error_get_errno (err) == ENOSYS)
+            {
+              /* mount_setattr(2) is not available before Linux 5.12:
+                 attach the mount first, then remount it.  */
+              crun_error_release (err);
+              ret = syscall_move_mount (srcfd, "", fd, "", MOVE_MOUNT_T_EMPTY_PATH | MOVE_MOUNT_F_EMPTY_PATH);
+              if (LIKELY (ret >= 0))
+                {
+                  cleanup_close int mountedfd = -1;
+
+                  if (rel_dev)
+                    mountedfd = openat (devfd, rel_dev, O_NOFOLLOW | O_CLOEXEC | O_PATH);
+                  else
+                    mountedfd = safe_openat (get_private_data (container)->rootfsfd, rootfs,
+                                             consume_slashes (normalized_path), O_NOFOLLOW | O_CLOEXEC | O_PATH, 0, err);
+                  if (UNLIKELY (mountedfd < 0))
+                    return rel_dev ? crun_make_error (err, errno, "openat `%s`", device->path) : mountedfd;
+
+                  return do_remount (container, mountedfd, normalized_path, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NOEXEC,
+                                     NULL, err);
+                }
+            }
           else
             crun_error_release (err);
         }
@@ -2619,7 +2965,7 @@ create_missing_devs (libcrun_container_t *container, bool binds, libcrun_error_t
   if (! def || ! def->linux)
     return 0;
 
-  devfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, "dev", O_CLOEXEC | O_PATH | O_DIRECTORY, 0, err);
+  devfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, "dev", O_CLOEXEC | O_PATH | O_DIRECTORY | O_NOFOLLOW, 0, err);
   if (UNLIKELY (devfd < 0))
     return devfd;
 
@@ -3035,10 +3381,10 @@ prepare_sysfs_or_proc_mount (libcrun_container_t *container, const char *target,
 }
 
 static int
-handle_tmpcopyup (libcrun_container_t *container, const char *rootfs, const char *target,
-                  int copy_from_fd, libcrun_error_t *err)
+handle_tmpcopyup (libcrun_container_t *container, const char *target, int mountfd, int copy_from_fd,
+                  libcrun_error_t *err)
 {
-  int destfd, ret;
+  int destfd, procfd, ret;
   cleanup_close int tmpfd = copy_from_fd;
 
   target = consume_slashes (target);
@@ -3046,13 +3392,20 @@ handle_tmpcopyup (libcrun_container_t *container, const char *rootfs, const char
   if (is_empty_string (target))
     return crun_make_error (err, 0, "tmpcopyup on `/` is not supported");
 
-  destfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, target,
-                        O_CLOEXEC | O_DIRECTORY, 0, err);
+  if (UNLIKELY (mountfd < 0))
+    return crun_make_error (err, 0, "internal error: no fd for the tmpcopyup mount `%s`", target);
+
+  procfd = get_procfd (get_private_data (container), err);
+  if (UNLIKELY (procfd < 0))
+    return procfd;
+
+  /* mountfd is opened with O_PATH, reopen the fd so it can write.  */
+  destfd = openat (mountfd, ".", O_CLOEXEC | O_DIRECTORY);
   if (UNLIKELY (destfd < 0))
-    return crun_error_wrap (err, "open `%s` to write for tmpcopyup", target);
+    return crun_make_error (err, errno, "open `%s` to write for tmpcopyup", target);
 
   // copy_recursive_fd_to_fd closes tmpfd and destfd
-  ret = copy_recursive_fd_to_fd (tmpfd, destfd, target, target, err);
+  ret = copy_recursive_fd_to_fd (procfd, tmpfd, destfd, target, target, err);
   tmpfd = -1;
   return ret;
 }
@@ -3061,6 +3414,9 @@ static int
 get_mount_label_how (const char *type, bool is_sysfs_or_proc)
 {
   if (is_sysfs_or_proc)
+    return LABEL_NONE;
+
+  if (strcmp (type, "cgroup") == 0 || strcmp (type, "cgroup2") == 0)
     return LABEL_NONE;
 
   if (strcmp (type, "mqueue") == 0)
@@ -3153,7 +3509,9 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
   mode_t src_mode = S_IFDIR;
   cleanup_close int copy_from_fd = -1;
   cleanup_close int targetfd = -1;
+  cleanup_close int mountfd = -1;
   bool mounted = false;
+  bool copied_symlink = false;
   bool is_sysfs_or_proc;
   uint64_t rec_clear = 0;
   uint64_t rec_set = 0;
@@ -3189,7 +3547,15 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
           source_mountfd = get_bind_mount (get_private_data (container)->rootfsfd, rel_source, (flags & MS_REC) != 0,
                                            false, (extra_flags & OPTION_SRC_NOFOLLOW) != 0, propagation, err);
           if (UNLIKELY (source_mountfd < 0))
-            return crun_error_wrap (err, "open mount source `%s`", mount->source);
+            {
+              int errno_ = crun_error_get_errno (err);
+
+              if (errno_ != ENOSYS && errno_ != EPERM)
+                return crun_error_wrap (err, "open mount source `%s`", mount->source);
+
+              // Fall back to regular mount.
+              crun_error_release (err);
+            }
         }
     }
 
@@ -3285,6 +3651,14 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
               bind_source = (mount->source[1] == '\0') ? "." : mount->source + 1;
             }
           ret = get_bind_mount (bind_dirfd, bind_source, true, true, extra_flags & OPTION_SRC_NOFOLLOW, MS_PRIVATE, err);
+          if (UNLIKELY (ret < 0) && crun_error_get_errno (err) == ENOSYS)
+            {
+              /* mount_setattr(2) is not available before Linux 5.12: take
+                 the clone as it is, it gets its flags from the remount
+                 below, and the propagation of the rootfs from its source.  */
+              crun_error_release (err);
+              ret = get_bind_mount (bind_dirfd, bind_source, true, false, extra_flags & OPTION_SRC_NOFOLLOW, 0, err);
+            }
           if (UNLIKELY (ret < 0))
             return ret;
 
@@ -3305,6 +3679,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
         return ret;
 
       mounted = true;
+      copied_symlink = true;
     }
   else if (is_sysfs_or_proc)
     {
@@ -3373,6 +3748,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
             }
 
           mounted = true;
+          mountfd = get_and_reset (&source_mountfd);
 
           if (is_empty_string (target))
             {
@@ -3428,7 +3804,7 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
         {
           int extra_flags = get_mount_label_how (type, is_sysfs_or_proc) | remount_how;
 
-          ret = do_mount (container, source, targetfd, target, type, flags, data, extra_flags, err);
+          ret = do_mount_get_fd (container, source, targetfd, target, type, flags, data, extra_flags, &mountfd, err);
           if (UNLIKELY (ret < 0))
             return ret;
         }
@@ -3437,22 +3813,26 @@ process_single_mount (libcrun_container_t *container, const char *rootfs,
   if (copy_from_fd >= 0)
     {
       // handle_tmpcopyup closes copy_from_fd
-      ret = handle_tmpcopyup (container, rootfs, target, copy_from_fd, err);
+      ret = handle_tmpcopyup (container, target, mountfd, copy_from_fd, err);
       copy_from_fd = -1;
       if (UNLIKELY (ret < 0))
         return ret;
     }
 
-  if (rec_clear || rec_set)
+  /* If a symlink was created instead of a mount, there is nothing to apply the
+     recursive options to: what the symlink leads to must not be modified.  */
+  if ((rec_clear || rec_set) && ! copied_symlink)
     {
-      const bool is_dir = S_ISDIR (src_mode);
-      cleanup_close int dfd = -1;
+      /* Use the mount itself when there is a fd for it: resolving the target
+         again could lead to a different mount.  */
+      if (mountfd < 0)
+        {
+          mountfd = reopen_mount_target (container, targetfd, target, err);
+          if (UNLIKELY (mountfd < 0))
+            return crun_error_wrap (err, "open mount target `/%s`", target);
+        }
 
-      dfd = safe_openat (get_private_data (container)->rootfsfd, rootfs, target, O_RDONLY | O_PATH | O_CLOEXEC | (is_dir ? O_DIRECTORY : 0), 0, err);
-      if (UNLIKELY (dfd < 0))
-        return crun_error_wrap (err, "open mount target `/%s`", target);
-
-      ret = do_mount_setattr (true, target, dfd, rec_clear, rec_set, err);
+      ret = do_mount_setattr (true, target, mountfd, rec_clear, rec_set, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
@@ -3741,13 +4121,8 @@ do_finalize_notify_socket (libcrun_container_t *container, const char *rootfs, l
           /* the tree was cloned from the host mount namespace and is still in
              the peer group of its source, so make it private like the mount(2)
              fallback below does.  TARGETFD is now underneath the new mount,
-             so reopen the target.  */
-          close_and_reset (&targetfd);
-          targetfd = open_mount_target (container, container_notify_socket_path_dir, err);
-          if (UNLIKELY (targetfd < 0))
-            return targetfd;
-
-          ret = do_mount (container, NULL, targetfd, container_notify_socket_path_dir, NULL,
+             so use the fd of the mount itself.  */
+          ret = do_mount (container, NULL, notify_socket_tree_fd, container_notify_socket_path_dir, NULL,
                           MS_REC | MS_PRIVATE, NULL, LABEL_NONE, err);
           if (UNLIKELY (ret < 0))
             return ret;
@@ -4087,6 +4462,7 @@ open_mount_of_type (libcrun_container_t *container,
   const char *label_type = NULL;
   const char *label_val = NULL;
   const char *fstype;
+  int label_how = LABEL_NONE;
   int mnt_fd;
   size_t j;
 
@@ -4104,8 +4480,8 @@ open_mount_of_type (libcrun_container_t *container,
     {
       bool is_sysfs_or_proc = strcmp (fstype, "sysfs") == 0
                               || strcmp (fstype, "proc") == 0;
-      int extra_flags = get_mount_label_how (fstype, is_sysfs_or_proc);
-      if (extra_flags == LABEL_MOUNT)
+      label_how = get_mount_label_how (fstype, is_sysfs_or_proc);
+      if (label_how == LABEL_MOUNT)
         {
           label_type = get_selinux_context_type (container, err);
           if (label_type == NULL)
@@ -4126,6 +4502,11 @@ open_mount_of_type (libcrun_container_t *container,
   mnt_fd = fsopen_mount (fstype, mount->source, label_type, label_val, mnt_data);
   if (mnt_fd < 0 && label_type)
     mnt_fd = fsopen_mount (fstype, mount->source, NULL, NULL, mnt_data);
+
+#ifdef HAVE_FGETXATTR
+  if (mnt_fd >= 0 && label_how == LABEL_XATTR)
+    apply_selinux_xattr (container, mnt_fd, label_how, def->linux->mount_label);
+#endif
 
   return mnt_fd;
 }
@@ -5312,7 +5693,7 @@ get_rlimit_resource (const char *name)
 
 int
 libcrun_set_rlimits (runtime_spec_schema_config_schema_process_rlimits_element **new_rlimits, size_t len,
-                     libcrun_error_t *err)
+                     bool best_effort, libcrun_error_t *err)
 {
   size_t i, j;
   /* Check for duplicate rlimit types.  */
@@ -5338,7 +5719,20 @@ libcrun_set_rlimits (runtime_spec_schema_config_schema_process_rlimits_element *
                      (unsigned long long) limit.rlim_cur,
                      (unsigned long long) limit.rlim_max);
       if (UNLIKELY (setrlimit (resource, &limit) < 0))
-        return crun_make_error (err, errno, "setrlimit `%s`", type);
+        {
+          struct rlimit cur;
+
+          /* An unprivileged process cannot raise its hard limit, use
+             the current one instead.  */
+          if (! best_effort || errno != EPERM || getrlimit (resource, &cur) < 0 || limit.rlim_max <= cur.rlim_max)
+            return crun_make_error (err, errno, "setrlimit `%s`", type);
+
+          limit.rlim_max = cur.rlim_max;
+          if (limit.rlim_cur > limit.rlim_max)
+            limit.rlim_cur = limit.rlim_max;
+          if (UNLIKELY (setrlimit (resource, &limit) < 0))
+            return crun_make_error (err, errno, "setrlimit `%s`", type);
+        }
     }
   return 0;
 }
@@ -6306,7 +6700,9 @@ precreate_device (libcrun_container_t *container, int devs_dirfd, size_t i, libc
   if (UNLIKELY (ret < 0))
     return ret;
 
-  return get_bind_mount (devs_dirfd, name, false, false, false, MS_PRIVATE, err);
+  /* The tmpfs is private already, and so is its clone.  Not changing the
+     propagation avoids mount_setattr(2), not available before Linux 5.12.  */
+  return get_bind_mount (devs_dirfd, name, false, false, false, 0, err);
 }
 
 /* Mount a tmpfs on PATH and create there the nodes of the devices in the
@@ -6387,12 +6783,39 @@ send_mounts (int sync_socket_host, struct libcrun_fd_map *fds, size_t how_many, 
   return 0;
 }
 
+/* Move to a new mount namespace where all the mounts have the propagation
+   PROPAGATION.  Return in CURRENT_MOUNTNS the mount namespace to go back to.  */
+static int
+enter_mountns_with_propagation (libcrun_container_t *container, unsigned long propagation, int *current_mountns,
+                                libcrun_error_t *err)
+{
+  cleanup_close int mountns = -1;
+  int ret;
+
+  mountns = libcrun_open_proc_file (container, "self/ns/mnt", O_RDONLY, err);
+  if (UNLIKELY (mountns < 0))
+    return mountns;
+
+  ret = unshare (CLONE_NEWNS);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "unshare `CLONE_NEWNS`");
+
+  *current_mountns = get_and_reset (&mountns);
+
+  ret = mount (NULL, "/", NULL, MS_REC | propagation, NULL);
+  if (UNLIKELY (ret < 0))
+    return crun_make_error (err, errno, "change the propagation of `/`");
+
+  return 0;
+}
+
 static int
 prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sync_socket_host, libcrun_error_t *err)
 {
   runtime_spec_schema_config_schema *def = container->container_def;
   cleanup_close_map struct libcrun_fd_map *mount_fds = NULL;
   bool has_userns = (get_private_data (container)->unshare_flags & CLONE_NEWUSER) ? true : false;
+  cleanup_close int current_mountns = -1;
   cleanup_free char *rootfs = NULL;
   size_t how_many = 0;
   size_t i;
@@ -6424,7 +6847,7 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
 
       ret = maybe_get_idmapped_mount (container, def, def->mounts[i], pid, &mount_fd, &has_mappings, err);
       if (UNLIKELY (ret < 0))
-        return ret;
+        goto restore_mountns;
 
       /* If the mount has no mappings and there is not a different user namespace, create the mount later as part of the container setup.
          Skip copy-symlink mounts: open_tree follows the symlink, losing the
@@ -6441,6 +6864,20 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
             propagation = MS_PRIVATE;
 
           mount_fd = get_bind_mount (-1, def->mounts[i]->source, recursive, false, nofollow, propagation, err);
+          if (UNLIKELY (mount_fd < 0) && crun_error_get_errno (err) == ENOSYS && ! (propagation & MS_UNBINDABLE))
+            {
+              /* mount_setattr(2) is not available before Linux 5.12.  Clone
+                 the mounts in a mount namespace where they already have the
+                 wanted propagation, so the clones have it too.  */
+              crun_error_release (err);
+              if (current_mountns < 0)
+                {
+                  ret = enter_mountns_with_propagation (container, propagation, &current_mountns, err);
+                  if (UNLIKELY (ret < 0))
+                    goto restore_mountns;
+                }
+              mount_fd = get_bind_mount (-1, def->mounts[i]->source, recursive, false, nofollow, 0, err);
+            }
           if (UNLIKELY (mount_fd < 0))
             crun_error_release (err);
         }
@@ -6451,7 +6888,13 @@ prepare_and_send_mount_mounts (libcrun_container_t *container, pid_t pid, int sy
       mount_fds->fds[i] = mount_fd;
     }
 
-  return send_mounts (sync_socket_host, mount_fds, how_many, def->mounts_len, err);
+  ret = send_mounts (sync_socket_host, mount_fds, how_many, def->mounts_len, err);
+
+restore_mountns:
+  if (current_mountns >= 0 && UNLIKELY (setns (current_mountns, CLONE_NEWNS) < 0) && ret >= 0)
+    return crun_make_error (err, errno, "setns `CLONE_NEWNS`");
+
+  return ret;
 }
 
 static int
@@ -6676,16 +7119,25 @@ receive_mounts (struct libcrun_fd_map *fds, int sync_socket_container, libcrun_e
    its namespaces with crun exec before the container is started) requires
    CAP_SYS_PTRACE in the user namespace crun runs in.  The capability check
    is done before creating the container user namespace, where the process
-   has all capabilities.  */
+   has all capabilities.
+
+   Changing the credentials of the init resets its dumpable flag to the
+   value of fs.suid_dumpable, so this is done again after set_id_init.  At
+   that point, if crun has no CAP_SYS_PTRACE, make the init dumpable again
+   when its user namespace was created by crun, as there is no other
+   unprivileged process in it.  When an existing user namespace is joined,
+   its processes could access the init, so leave the flag as it is.  */
 static int
-set_init_non_dumpable (libcrun_container_t *container, libcrun_error_t *err)
+set_init_dumpable (libcrun_container_t *container, bool restore_dumpable, libcrun_error_t *err)
 {
   int ret;
 
-  if (! container->host_has_cap_sys_ptrace)
+  if (container->host_has_cap_sys_ptrace)
+    ret = prctl (PR_SET_DUMPABLE, 0, 0, 0, 0);
+  else if (restore_dumpable)
+    ret = prctl (PR_SET_DUMPABLE, 1, 0, 0, 0);
+  else
     return 0;
-
-  ret = prctl (PR_SET_DUMPABLE, 0, 0, 0, 0);
   if (UNLIKELY (ret < 0))
     return crun_make_error (err, errno, "prctl (PR_SET_DUMPABLE)");
 
@@ -6879,7 +7331,7 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
 
   /* Do it before joining any namespace, otherwise the process would be
      visible in a joined PID namespace while it is still dumpable.  */
-  ret = set_init_non_dumpable (container, err);
+  ret = set_init_dumpable (container, false, err);
   if (UNLIKELY (ret < 0))
     return ret;
 
@@ -6989,7 +7441,13 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
           if (init_status->join_pidns && ! delayed_pidns_fork && strcmp (def->mounts[i]->type, "proc") == 0)
             fd = fsopen_mount (def->mounts[i]->type, def->mounts[i]->source, NULL, NULL, NULL);
           if (init_status->join_ipcns && strcmp (def->mounts[i]->type, "mqueue") == 0)
-            fd = fsopen_mount (def->mounts[i]->type, def->mounts[i]->source, NULL, NULL, NULL);
+            {
+              fd = fsopen_mount (def->mounts[i]->type, def->mounts[i]->source, NULL, NULL, NULL);
+#ifdef HAVE_FGETXATTR
+              if (fd >= 0 && def->linux && def->linux->mount_label)
+                apply_selinux_xattr (container, fd, LABEL_XATTR, def->linux->mount_label);
+#endif
+            }
 
           if (fd >= 0)
             {
@@ -7051,7 +7509,7 @@ init_container (libcrun_container_t *container, int sync_socket_container, struc
 
       /* Changing the credentials resets the dumpable flag to the value of
          fs.suid_dumpable, so set it again.  */
-      ret = set_init_non_dumpable (container, err);
+      ret = set_init_dumpable (container, init_status->userns_index < 0, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
@@ -7192,13 +7650,16 @@ libcrun_handle_pidfd_receiver (pid_t pid, libcrun_container_t *container, libcru
   return send_fd_to_socket (client_fd, pidfd, err);
 }
 
-static bool
-has_exec_cpu_affinity (runtime_spec_schema_config_schema_process *process)
+static const char *
+get_exec_cpu_affinity (runtime_spec_schema_config_schema_process *process, bool initial)
 {
-  if (process == NULL || process->exec_cpu_affinity == NULL)
-    return false;
-  return (! is_empty_string (process->exec_cpu_affinity->initial))
-         || (! is_empty_string (process->exec_cpu_affinity->final));
+  if (process == NULL)
+    return NULL;
+  if (process->cpu_affinity)
+    return initial ? process->cpu_affinity->exec_runtime : process->cpu_affinity->exec_container;
+  if (process->exec_cpu_affinity)
+    return initial ? process->exec_cpu_affinity->initial : process->exec_cpu_affinity->final;
+  return NULL;
 }
 
 pid_t
@@ -7252,7 +7713,7 @@ libcrun_run_linux_container (libcrun_container_t *container, container_entrypoin
   /* This must be done before we enter a user namespace.  */
   if (def->process)
     {
-      ret = libcrun_set_rlimits (def->process->rlimits, def->process->rlimits_len, err);
+      ret = libcrun_set_rlimits (def->process->rlimits, def->process->rlimits_len, false, err);
       if (UNLIKELY (ret < 0))
         return ret;
     }
@@ -7332,10 +7793,10 @@ libcrun_run_linux_container (libcrun_container_t *container, container_entrypoin
   /* Check if there are still namespaces that require a fork().  */
   if (init_status.namespaces_to_unshare & (CLONE_NEWPID | CLONE_NEWTIME))
     {
-      /* If we need to make another fork(), make sure the NEWPID is always
-         created as part of that.  */
+      /* If we need to make another fork(), make sure a requested NEWPID
+         is created as part of that.  */
+      init_status.namespaces_to_unshare |= first_clone_args & CLONE_NEWPID;
       first_clone_args &= ~CLONE_NEWPID;
-      init_status.namespaces_to_unshare |= CLONE_NEWPID;
       init_status.must_fork = true;
       init_status.can_delay_pidns_fork = false;
     }
@@ -7547,19 +8008,9 @@ join_process_parent_helper (libcrun_context_t *context,
   if (UNLIKELY (ret < 0))
     return crun_make_error (err, errno, "waitpid for exec child pid");
 
-  if (process && process->exec_cpu_affinity)
-    {
-      ret = libcrun_set_cpu_affinity_from_string (pid, process->exec_cpu_affinity->initial, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
-    }
-
-  if (! has_exec_cpu_affinity (process))
-    {
-      ret = libcrun_reset_cpu_affinity_mask (pid, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
-    }
+  ret = libcrun_set_cpu_affinity_or_reset (pid, get_exec_cpu_affinity (process, true), err);
+  if (UNLIKELY (ret < 0))
+    return ret;
 
   if (need_move_to_cgroup)
     {
@@ -7585,12 +8036,9 @@ join_process_parent_helper (libcrun_context_t *context,
   if (UNLIKELY (ret < 0))
     return ret;
 
-  if (process && process->exec_cpu_affinity)
-    {
-      ret = libcrun_set_cpu_affinity_from_string (pid, process->exec_cpu_affinity->final, err);
-      if (UNLIKELY (ret < 0))
-        return ret;
-    }
+  ret = libcrun_set_cpu_affinity_from_string (pid, get_exec_cpu_affinity (process, false), err);
+  if (UNLIKELY (ret < 0))
+    return ret;
 
   ret = libcrun_apply_intelrdt (context->id, container, pid, LIBCRUN_INTELRDT_MOVE, err);
   if (UNLIKELY (ret < 0))
@@ -7860,7 +8308,7 @@ libcrun_join_process (libcrun_context_t *context,
 
   /* Do not join the cgroup immediately if an initial CPU affinity mask is specified, so that
      the process can set the cpu affinity before joining the target cgroup.  */
-  if (cgroup_dirfd < 0 || (process->exec_cpu_affinity && process->exec_cpu_affinity->initial))
+  if (cgroup_dirfd < 0 || ! is_empty_string (get_exec_cpu_affinity (process, true)))
     need_move_to_cgroup = true;
   else
     {
@@ -7977,6 +8425,13 @@ libcrun_join_process (libcrun_context_t *context,
           ptmx_fd = open_terminal (&pty, process, err);
           if (UNLIKELY (ptmx_fd < 0))
             send_error_to_sync_socket_and_die (sync_fd, true, err);
+
+          if (context->console_socket == NULL)
+            {
+              ret = libcrun_clear_onlcr (ptmx_fd, err);
+              if (UNLIKELY (ret < 0))
+                send_error_to_sync_socket_and_die (sync_fd, true, err);
+            }
 
           ret = send_fd_to_socket (sync_fd, ptmx_fd, err);
           if (UNLIKELY (ret < 0))
