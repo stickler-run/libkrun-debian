@@ -129,20 +129,20 @@ impractical.
 
 ## Release-linked APT repository
 
-This adapts the Stickler release design: GitHub Pages serves only APT
-metadata, while each `.deb` stays attached to a GitHub Release in the source
-repository.
+This adapts the Stickler release design in `stickler-run/apt-repo`: GitHub
+Pages serves only APT metadata at `https://apt.stickler.run`, while each
+`.deb` stays attached to a GitHub Release in the source repository.
 
 ### Pages layout
 
 ```
-/apt/<archive-keyring>.pgp
-/apt/dists/<suite>/main/binary-amd64/Packages*
-/apt/dists/<suite>/main/binary-amd64/Release
-/apt/dists/<suite>/Release
-/apt/dists/<suite>/InRelease
-/apt/dists/<suite>/Release.gpg
-/apt/manifest.txt
+<archive-keyring>.pgp
+dists/<suite>/main/binary-amd64/Packages*
+dists/<suite>/main/binary-amd64/Release
+dists/<suite>/Release
+dists/<suite>/InRelease
+dists/<suite>/Release.gpg
+manifest.txt
 ```
 
 There is no `pool/` directory of binaries on Pages. Each `Packages` entry
@@ -167,16 +167,16 @@ including it prevents collisions between repositories and tags.
 Use a Cloudflare Redirect Rule per source repository (recommended; simple
 and keeps repository mappings independent):
 
-- `https://<apt-domain>/apt/pool/krun/*/*.deb` redirects to
+- `https://apt.stickler.run/pool/krun/*/*.deb` redirects to
   `https://github.com/<owner>/<libkrun-repo>/releases/download/${1}/${2}.deb`
-- `https://<apt-domain>/apt/pool/linux-azure/*/*.deb` redirects to
+- `https://apt.stickler.run/pool/linux-azure/*/*.deb` redirects to
   `https://github.com/<owner>/<linux-azure-repo>/releases/download/${1}/${2}.deb`
 
 The first wildcard captures the release tag and the second captures the
 asset filename without `.deb`. APT follows the HTTP 302 to the GitHub
 Release asset. If there are many repositories or asset filenames with `+`
-or `~` need explicit URL encoding, a single Cloudflare Worker on
-`/apt/pool/*` can perform the same mapping.
+or `~` need explicit URL encoding, a single Cloudflare Worker on `/pool/*`
+can perform the same mapping.
 
 A custom domain proxied through Cloudflare is required for redirect rules
 (as in the Stickler document); bare `github.io` Pages URLs cannot have
