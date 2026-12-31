@@ -1,8 +1,8 @@
-# krun-stack maintenance guide
+# libkrun-debian maintenance guide
 
-`krun-stack` packages the libkrun stack in Debian source-package format. Each
-top-level package directory contains an upstream source tree and its own
-`debian/` directory. The top-level `versions.txt` is the quick version
+`libkrun-debian` packages libkrun, libkrunfw, and crun in Debian source-package
+format. Each top-level package directory contains an upstream source tree and
+its own `debian/` directory. The top-level `versions.txt` is the quick version
 manifest, and `build.sh` builds the packages in dependency order.
 
 ## Branches

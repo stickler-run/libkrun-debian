@@ -1,6 +1,8 @@
-# krun-stack
+# libkrun-debian
 
-Debian packaging monorepo for the libkrun stack on Debian 13 (trixie).
+Debian-format packaging repository for libkrun, libkrunfw, and crun on
+Debian 13 (trixie). The `ubuntu-26.04` branch carries the Ubuntu 26.04
+(resolute) packaging.
 
 | Package | Version | Directory | Notes |
 | --- | --- | --- | --- |

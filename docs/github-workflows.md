@@ -1,6 +1,6 @@
 # GitHub Actions plan for Debian and Ubuntu package builds
 
-This plan covers building the krun-stack packages for Debian 13 (trixie)
+This plan covers building the libkrun-debian packages for Debian 13 (trixie)
 from `main` and Ubuntu 26.04 (resolute) from `ubuntu-26.04`, rebuilding only
 packages affected by a change, publishing `.deb` files as GitHub Release
 assets, and serving one signed APT repository from GitHub Pages whose pool
