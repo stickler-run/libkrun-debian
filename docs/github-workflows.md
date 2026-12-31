@@ -131,7 +131,7 @@ impractical.
 ## Release-linked APT repository
 
 This adapts the Stickler release design in `stickler-run/apt-repo`: GitHub
-Pages serves only APT metadata at `https://apt.stickler.run`, while each
+Pages serves only APT metadata at `https://repo.stickler.run`, while each
 `.deb` stays attached to a GitHub Release in the source repository.
 
 ### Pages layout
@@ -168,9 +168,9 @@ including it prevents collisions between repositories and tags.
 Use a Cloudflare Redirect Rule per source repository (recommended; simple
 and keeps repository mappings independent):
 
-- `https://apt.stickler.run/pool/libkrun-debian/*/*.deb` redirects to
+- `https://repo.stickler.run/pool/libkrun-debian/*/*.deb` redirects to
   `https://github.com/stickler-run/libkrun-debian/releases/download/${1}/${2}.deb`
-- `https://apt.stickler.run/pool/stickler/*/*.deb` redirects to
+- `https://repo.stickler.run/pool/stickler/*/*.deb` redirects to
   `https://github.com/benalbrecht/stickler/releases/download/${1}/${2}.deb`
 
 The first wildcard captures the release tag and the second captures the
