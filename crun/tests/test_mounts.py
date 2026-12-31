@@ -16,7 +16,11 @@
 # along with crun.  If not, see <http://www.gnu.org/licenses/>.
 
 import sys
+import errno
 import copy
+import ctypes
+import errno
+import threading
 import functools
 import importlib.util
 import socket
@@ -95,7 +99,11 @@ def test_mount_fifo():
 
     os.mkfifo(source_file)
 
-    for options in ([], ["ro"], ["rro"]):
+    all_options = [[], ["ro"]]
+    # rro needs mount_setattr(2), not available before Linux 5.12.
+    if is_mount_setattr_available():
+        all_options.append(["rro"])
+    for options in all_options:
         mount_opt = {"destination": "/fifo", "type": "bind", "source": source_file, "options": options + ["bind"]}
         conf['mounts'].append(mount_opt)
         out, _ = run_and_get_output(conf, hide_stderr=True)
@@ -115,7 +123,11 @@ def test_mount_unix_socket():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     server.bind(source_file)
 
-    for options in ([], ["ro"], ["rro"]):
+    all_options = [[], ["ro"]]
+    # rro needs mount_setattr(2), not available before Linux 5.12.
+    if is_mount_setattr_available():
+        all_options.append(["rro"])
+    for options in all_options:
         mount_opt = {"destination": "/unix-socket", "type": "bind", "source": source_file, "options": options + ["bind"]}
         conf['mounts'].append(mount_opt)
         out, _ = run_and_get_output(conf, hide_stderr=True)
@@ -261,6 +273,71 @@ def test_mount_bind_source_in_rootfs():
         return -1
     return 0
 
+def test_mount_bind_source_proc_self_fd():
+    # A bind mount source can be an inherited fd, named as /proc/self/fd/N,
+    # without --preserve-fds.  It is closed once the mounts are done, as
+    # are the inherited fds that the configuration does not refer to.
+    if is_rootless():
+        return (77, "requires root privileges")
+    # Without a user namespace the source is cloned with open_tree(2) before
+    # the mount namespace is unshared, which needs mount_setattr(2) to set
+    # the propagation.  Otherwise it is mounted with mount(2) from the new
+    # mount namespace, where the kernel rejects a source that belongs to
+    # another one.
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
+
+    srcdir = tempfile.mkdtemp(dir=get_tests_root())
+    marker = os.path.join(srcdir, "marker")
+    with open(marker, "w") as f:
+        f.write("marker-content")
+
+    fds = []
+    cid = None
+    try:
+        fds.append(os.open(marker, os.O_RDONLY))
+        src_fd = os.open(srcdir, os.O_PATH | os.O_DIRECTORY)
+        fds.append(src_fd)
+        fds.append(os.open(marker, os.O_RDONLY))
+        for fd in fds:
+            os.set_inheritable(fd, True)
+
+        conf = base_config()
+        conf['process']['args'] = ['/init', 'cat', '/mnt/marker']
+        add_all_namespaces(conf)
+        conf['mounts'].append({"destination": "/mnt", "type": "bind",
+                               "source": "/proc/self/fd/%d" % src_fd,
+                               "options": ["bind", "ro"]})
+
+        proc, cid = run_and_get_output(conf, hide_stderr=True, command='create', use_popen=True)
+        if wait_for_state(cid, 'created') is None:
+            sys.stderr.write("# container %s was not created\n" % cid)
+            return -1
+
+        pid = json.loads(run_crun_command(['state', cid]))['pid']
+        fd_dir = "/proc/%d/fd" % pid
+        for name in os.listdir(fd_dir):
+            try:
+                target = os.readlink(os.path.join(fd_dir, name))
+            except FileNotFoundError:
+                continue
+            if target.startswith(srcdir):
+                sys.stderr.write("# fd %s -> %s is open in the created container\n" % (name, target))
+                return -1
+
+        run_crun_command(["start", cid])
+        out, _ = proc.communicate()
+        if "marker-content" not in str(out):
+            sys.stderr.write("# unexpected output: %s\n" % out)
+            return -1
+    finally:
+        for fd in fds:
+            os.close(fd)
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(srcdir)
+    return 0
+
 def test_mount_tmpfs_to_rootfs():
     # tmpcopyup on "/" is rejected: after pivot_root is moved before mounts,
     # there is no original rootfs content to copy from.
@@ -277,6 +354,104 @@ def test_mount_tmpfs_to_rootfs():
         return -1
     except Exception as e:
         return 0
+
+def test_mount_tmpfs_tmpcopyup():
+    """Verify tmpcopyup copies the content of the mount point to the new tmpfs."""
+    def prepare_rootfs(rootfs):
+        path = os.path.join(rootfs, "test-tmpcopyup", "dir")
+        os.makedirs(path)
+        with open(os.path.join(path, "file"), "w") as f:
+            f.write("copied-up")
+
+    for userns in [True, False]:
+        for options in [["tmpcopyup"], ["tmpcopyup", "ro"]]:
+            conf = base_config()
+            conf['process']['args'] = ['/init', 'cat', '/test-tmpcopyup/dir/file']
+            add_all_namespaces(conf, userns=userns)
+            conf['mounts'].append({"destination": "/test-tmpcopyup", "type": "tmpfs", "source": "tmpfs", "options": options})
+            out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare_rootfs)
+            if "copied-up" not in out:
+                logger.info("tmpcopyup test failed with options %s, userns=%s: expected 'copied-up'", options, userns)
+                logger.info("actual output: %s", out)
+                return -1
+    return 0
+
+def tmpcopyup_redirect_check(options):
+    """Return 0 if tmpcopyup never copied outside of the new mount, -1 otherwise."""
+    host = tempfile.mkdtemp(dir=get_tests_root())
+    good = os.path.join(host, "good")
+    evil = os.path.join(host, "evil")
+    link = os.path.join(host, "link")
+    tmp_link = os.path.join(host, "tmp-link")
+
+    os.makedirs(good)
+    os.makedirs(evil)
+    with open(os.path.join(good, "marker"), "w") as f:
+        f.write("copied-up")
+    os.symlink("good", link)
+
+    stop = threading.Event()
+
+    def flip():
+        target = "evil"
+        while not stop.is_set():
+            os.symlink(target, tmp_link)
+            os.replace(tmp_link, link)
+            target = "good" if target == "evil" else "evil"
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'true']
+    add_all_namespaces(conf)
+    conf['mounts'].append({"destination": "/shared", "type": "bind", "source": host, "options": ["rbind", "rw"]})
+    conf['mounts'].append({"destination": "/shared/link", "type": "tmpfs", "source": "tmpfs", "options": options})
+
+    succeeded = 0
+    last_error = None
+    thread = threading.Thread(target=flip)
+    thread.start()
+    try:
+        for _ in range(50):
+            try:
+                run_and_get_output(conf, hide_stderr=True)
+                succeeded += 1
+            except Exception as e:
+                last_error = e
+            if os.path.exists(os.path.join(evil, "marker")):
+                logger.info("tmpcopyup with options %s copied into a directory other than the new mount", options)
+                return -1
+        if succeeded == 0:
+            logger.info("no container could be created with options %s: %s", options, last_error)
+            return -1
+        return 0
+    finally:
+        stop.set()
+        thread.join()
+        shutil.rmtree(host, ignore_errors=True)
+
+def test_mount_tmpcopyup_no_redirect():
+    """Verify tmpcopyup does not copy into the directory a swapped symlink leads to after the mount."""
+    # The comma in the mpol value makes fsconfig(2) fail, so that mount(2) is used.
+    mpol = "mpol=interleave:0,0"
+
+    variants = [["tmpcopyup"], ["tmpcopyup", "ro"]]
+
+    # A kernel without NUMA support rejects mpol.  mount(8) must not use
+    # fsconfig(2) either.
+    env = dict(os.environ, LIBMOUNT_FORCE_MOUNT2="always")
+    probe = tempfile.mkdtemp(dir=get_tests_root())
+    try:
+        if subprocess.call(["unshare", "-m", "mount", "-t", "tmpfs", "-o", mpol, "tmpfs", probe],
+                           env=env, stderr=subprocess.DEVNULL) == 0:
+            variants += [["tmpcopyup", mpol], ["tmpcopyup", "ro", mpol]]
+        else:
+            logger.info("cannot mount a tmpfs with %s, not testing the mount(2) fallback", mpol)
+    finally:
+        os.rmdir(probe)
+
+    for options in variants:
+        if tmpcopyup_redirect_check(options) != 0:
+            return -1
+    return 0
 
 def test_ro_cgroup():
     for cgroupns in [True, False]:
@@ -359,6 +534,7 @@ def test_mount_symlink_not_existing():
         return 0
     return -1
 
+@requires_libmount
 def test_mount_readonly_should_inherit_options_from_parent():
     conf = base_config()
     conf['process']['args'] = ['/init', 'cat', '/proc/self/mountinfo']
@@ -374,7 +550,16 @@ def test_mount_readonly_should_inherit_options_from_parent():
 
     # final mount info must contain /test/world which is converted to readonly
     # but also inherits the flags from its parent
-    if "/test/world ro,nosuid,nodev,noexec,relatime" in out:
+    import libmount
+    fd = os.memfd_create("mountinfo")
+    try:
+        os.write(fd, out.encode())
+        m = libmount.Table("/proc/self/fd/%d" % fd).find_target("/test/world")
+    finally:
+        os.close(fd)
+    if m is None:
+        return -1
+    if {"ro", "nosuid", "nodev", "noexec"}.issubset(m.vfs_options.split(",")):
         return 0
     return -1
 
@@ -451,6 +636,45 @@ def test_mount_rro():
         if a is None or "ro" not in a:
             return -1
     return 0
+
+def test_mount_rro_no_redirect():
+    """Verify rro is applied to the new mount and not to where its target leads to after the mount."""
+    if subprocess.call([get_init_path(), "check-feature", "open_tree"]) != 0 or \
+       subprocess.call([get_init_path(), "check-feature", "move_mount"]) != 0:
+        return (77, "requires open_tree and move_mount syscalls")
+
+    # There is no libc wrapper to probe for mount_setattr on older systems.
+    ctypes.CDLL(None, use_errno=True).syscall(442, -1, b"", 0, None, 0)
+    if ctypes.get_errno() == errno.ENOSYS:
+        return (77, "requires the mount_setattr syscall")
+
+    def prepare_rootfs(rootfs):
+        os.makedirs(os.path.join(rootfs, "dir"))
+        os.makedirs(os.path.join(rootfs, "other"))
+        os.symlink(".", os.path.join(rootfs, "dir", "x"))
+        os.symlink("dir/x", os.path.join(rootfs, "link"))
+
+    source = tempfile.mkdtemp(dir=get_tests_root())
+    os.symlink("/other", os.path.join(source, "x"))
+
+    try:
+        for userns in [True, False]:
+            conf = base_config()
+            conf['process']['args'] = ['/init', 'cat', '/proc/self/mountinfo']
+            add_all_namespaces(conf, userns=userns)
+            conf['mounts'].append({"destination": "/other", "type": "tmpfs", "source": "tmpfs", "options": ["rw"]})
+            conf['mounts'].append({"destination": "/link", "type": "bind", "source": source, "options": ["rbind", "rro"]})
+            out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare_rootfs)
+            flags = {}
+            for line in out.splitlines():
+                fields = line.split()
+                flags[fields[4]] = fields[5].split(",")
+            if "ro" not in flags["/dir"] or "rw" not in flags["/other"]:
+                logger.info("rro applied to the wrong mount, userns=%s: %s", userns, out)
+                return -1
+        return 0
+    finally:
+        shutil.rmtree(source, ignore_errors=True)
 
 @requires_libmount
 def test_mount_rw():
@@ -809,6 +1033,8 @@ def test_add_remove_mounts():
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
     conf = base_config()
 
     conf['mounts'].append({"destination": "/foo", "type": "tmpfs", "source": "tmpfs", "options": ["rw"]})
@@ -878,6 +1104,8 @@ def test_remove_mounts_no_symlinks():
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
     conf = base_config()
     add_all_namespaces(conf)
     conf['linux']['readonlyPaths'] = ["/proc/sys"]
@@ -936,6 +1164,8 @@ def helper_add_mounts_nested_userns(init_arg: str, expect_failure: bool) -> int:
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
 
     bind_dir = os.path.join(get_tests_root(), "bind-mount")
     os.makedirs(bind_dir, exist_ok=True)
@@ -1016,6 +1246,8 @@ def test_add_mounts_container_namespaces():
         return (77, "requires root privileges")
     if not is_openat2_available():
         return (77, "requires openat2")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
 
     new_mounts = [{"destination": "/foo/tmpfs", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "size=64k", "mode=0700"]},
                   {"destination": "/foo/proc", "type": "proc", "source": "proc", "options": ["nosuid", "nodev", "noexec"]}]
@@ -1268,6 +1500,8 @@ def test_bind_mount_flags():
 def test_idmapped_mounts_without_userns():
     if is_rootless():
         return (77, "requires root privileges")
+    if not is_mount_setattr_available():
+        return (77, "requires mount_setattr")
     source_dir = os.path.join(get_tests_root(), "test-idmapped-mounts-no-userns")
     try:
         os.makedirs(source_dir)
@@ -1306,6 +1540,91 @@ def test_idmapped_mounts_without_userns():
                 return 1
     finally:
         shutil.rmtree(source_dir)
+
+    return 0
+
+
+def test_mount_mqueue_selinux_label():
+    """Verify that the mqueue mount root receives the requested SELinux label."""
+    if is_rootless():
+        return (77, "requires root privileges")
+    if '+SELINUX' not in get_crun_feature_string():
+        return (77, "requires SELinux support")
+    if not os.path.exists('/sys/fs/selinux/enforce'):
+        return (77, "SELinux not enabled")
+
+    label = b'system_u:object_r:container_file_t:s0'
+    with tempfile.TemporaryDirectory(dir=get_tests_root()) as directory:
+        try:
+            os.setxattr(directory, 'security.selinux', label)
+        except OSError as e:
+            if e.errno in (errno.EACCES, errno.EPERM, errno.EINVAL, errno.EOPNOTSUPP):
+                return (77, "cannot apply the container SELinux label: %s" % e)
+            raise
+
+    conf = base_config()
+    add_all_namespaces(conf)
+    conf['process']['args'] = ['/init', 'pause']
+    conf['linux']['mountLabel'] = label.decode()
+    conf['mounts'].append({
+        'destination': '/dev/mqueue',
+        'type': 'mqueue',
+        'source': 'mqueue',
+        'options': ['nosuid', 'noexec', 'nodev']
+    })
+
+    _, cid = run_and_get_output(conf, detach=True, hide_stderr=True)
+    try:
+        state = json.loads(run_crun_command(['state', cid]))
+        path = '/proc/%d/root/dev/mqueue' % state['pid']
+        actual = os.getxattr(path, 'security.selinux').rstrip(b'\0')
+        if actual != label:
+            logger.info("mqueue mount label: expected %s, got %s", label, actual)
+            return -1
+        return 0
+    finally:
+        run_crun_command(['delete', '-f', cid])
+
+
+@requires_libmount
+def test_mount_cgroup2_selinux_label():
+    """Verify that a cgroup2 mount works when a mount label is set."""
+    if '+SELINUX' not in get_crun_feature_string():
+        return (77, "requires SELinux support")
+    if not os.path.exists('/sys/fs/selinux/enforce'):
+        return (77, "SELinux not enabled")
+    if not is_cgroup_v2_unified():
+        return (77, "requires cgroup v2")
+
+    import libmount
+
+    for cgroup_type in ['cgroup', 'cgroup2']:
+        conf = base_config()
+        add_all_namespaces(conf, cgroupns=True, userns=True)
+        conf['process']['args'] = ['/init', 'cat', '/proc/self/mountinfo']
+        conf['linux']['mountLabel'] = 'system_u:object_r:container_file_t:s0'
+        for mount in conf['mounts']:
+            if mount['destination'] == '/sys/fs/cgroup':
+                mount['type'] = cgroup_type
+                mount['source'] = cgroup_type
+
+        try:
+            out, _ = run_and_get_output(conf, hide_stderr=True)
+        except subprocess.CalledProcessError as e:
+            if cgroup_type == 'cgroup':
+                return (77, "mount labels not available")
+            logger.info("cgroup2 mount with a mount label failed: %s", e)
+            return -1
+
+        fd = os.memfd_create("mountinfo")
+        try:
+            os.write(fd, out.encode())
+            m = libmount.Table("/proc/self/fd/%d" % fd).find_target("/sys/fs/cgroup")
+        finally:
+            os.close(fd)
+        if m is None or m.fstype != "cgroup2":
+            logger.info("no cgroup2 mount on /sys/fs/cgroup with type %s: %s", cgroup_type, out)
+            return -1
 
     return 0
 
@@ -1938,6 +2257,7 @@ def test_ro_cgroup2_mount_not_written():
 all_tests = {
     "mount-ro" : test_mount_ro,
     "mount-rro" : test_mount_rro,
+    "mount-rro-no-redirect": test_mount_rro_no_redirect,
     "mount-rw" : test_mount_rw,
     "mount-relatime" : test_mount_relatime,
     "mount-strictatime" : test_mount_strictatime,
@@ -1954,7 +2274,10 @@ all_tests = {
     "mount-dev" : test_mount_dev,
     "mount-bind-to-rootfs": test_mount_bind_to_rootfs,
     "mount-bind-source-in-rootfs": test_mount_bind_source_in_rootfs,
+    "mount-bind-source-proc-self-fd": test_mount_bind_source_proc_self_fd,
     "mount-tmpfs-to-rootfs": test_mount_tmpfs_to_rootfs,
+    "mount-tmpfs-tmpcopyup": test_mount_tmpfs_tmpcopyup,
+    "mount-tmpcopyup-no-redirect": test_mount_tmpcopyup_no_redirect,
     "mount-nodev" : test_mount_nodev,
     "mount-path-with-multiple-slashes" : test_mount_path_with_multiple_slashes,
     "mount-userns-bind-mount" : test_userns_bind_mount,
@@ -1980,6 +2303,8 @@ all_tests = {
     "mount-add-mounts-nested-userns-mountns": test_add_mounts_nested_userns_mountns,
     "mount-add-mounts-nested-userns": test_add_mounts_nested_userns,
     "mount-help": test_mount_help,
+    "mount-mqueue-selinux-label": test_mount_mqueue_selinux_label,
+    "mount-cgroup2-selinux-label": test_mount_cgroup2_selinux_label,
     "annotation-mount-context-type": test_annotation_mount_context_type,
     "mount-propagation-private": test_mount_propagation_private,
     "mount-no-leak-to-host": test_mount_no_leak_to_host,

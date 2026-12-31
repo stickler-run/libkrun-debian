@@ -1,0 +1,31 @@
+name: ci-ubuntu
+
+on:
+  push:
+    branches: [ubuntu-26.04]
+    paths:
+      - 'libkrun/**'
+      - 'libkrunfw/**'
+      - 'crun/**'
+      - 'build.sh'
+      - 'versions.txt'
+      - '.github/**'
+  pull_request:
+    branches: [ubuntu-26.04]
+    paths:
+      - 'libkrun/**'
+      - 'libkrunfw/**'
+      - 'crun/**'
+      - 'build.sh'
+      - 'versions.txt'
+      - '.github/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      distro: ubuntu-26.04

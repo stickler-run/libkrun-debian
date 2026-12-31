@@ -2477,6 +2477,257 @@ clone_runtime_spec_schema_config_schema_process_rlimits_element (runtime_spec_sc
   return move_ptr (ret);
 }
 
+define_cleaner_function (runtime_spec_schema_config_schema_process_cpu_affinity *, free_runtime_spec_schema_config_schema_process_cpu_affinity)
+
+runtime_spec_schema_config_schema_process_cpu_affinity *
+make_runtime_spec_schema_config_schema_process_cpu_affinity (json_object *tree, const struct parser_context *ctx, parser_error *err)
+{
+    __auto_cleanup (free_runtime_spec_schema_config_schema_process_cpu_affinity) runtime_spec_schema_config_schema_process_cpu_affinity *ret = NULL;
+    *err = NULL;
+    (void) ctx; /* Silence compiler warning.  */
+    /* A NULL tree means the value is absent.  This is the only case
+       where NULL is returned without setting *err, and callers rely
+       on it to tell an absent optional field from a failure.  */
+    if (tree == NULL)
+      return NULL;
+    ret = calloc (1, sizeof (*ret));
+    if (ret == NULL)
+      {
+        *err = strdup ("error allocating memory");
+        return NULL;
+      }
+  do
+    {
+    json_object * val = get_val (tree, "createRuntime", json_type_string);
+    if (val != NULL)
+      {
+        ret->create_runtime = dup_json_string (val, "createRuntime", err);
+        if (ret->create_runtime == NULL)
+          return NULL;
+      }
+  } while (0);
+  do
+    {
+    json_object * val = get_val (tree, "createContainer", json_type_string);
+    if (val != NULL)
+      {
+        ret->create_container = dup_json_string (val, "createContainer", err);
+        if (ret->create_container == NULL)
+          return NULL;
+      }
+  } while (0);
+  do
+    {
+    json_object * val = get_val (tree, "startContainer", json_type_string);
+    if (val != NULL)
+      {
+        ret->start_container = dup_json_string (val, "startContainer", err);
+        if (ret->start_container == NULL)
+          return NULL;
+      }
+  } while (0);
+  do
+    {
+    json_object * val = get_val (tree, "execRuntime", json_type_string);
+    if (val != NULL)
+      {
+        ret->exec_runtime = dup_json_string (val, "execRuntime", err);
+        if (ret->exec_runtime == NULL)
+          return NULL;
+      }
+  } while (0);
+  do
+    {
+    json_object * val = get_val (tree, "execContainer", json_type_string);
+    if (val != NULL)
+      {
+        ret->exec_container = dup_json_string (val, "execContainer", err);
+        if (ret->exec_container == NULL)
+          return NULL;
+      }
+  } while (0);
+  if (json_object_is_type (tree, json_type_object))
+    {
+      json_object *residual_obj = NULL;
+      size_t unknown_count = 0;
+
+      json_object_object_foreach (tree, key_str, key_val)
+        {
+          (void) key_val;
+          if (key_str != NULL
+              && strcmp (key_str, "createRuntime")
+  && strcmp (key_str, "createContainer")
+  && strcmp (key_str, "startContainer")
+  && strcmp (key_str, "execRuntime")
+  && strcmp (key_str, "execContainer"))
+            {
+              unknown_count++;
+              if (ctx->options & OPT_PARSE_FULLKEY)
+                {
+                  if (residual_obj == NULL)
+                    {
+                      residual_obj = json_object_new_object ();
+                      if (residual_obj == NULL)
+                        return NULL;
+                    }
+                  json_object_object_add (residual_obj, key_str, json_object_get (key_val));
+                }
+            }
+        }
+
+      if ((ctx->options & OPT_PARSE_STRICT) && unknown_count > 0 && ctx->errfile != NULL)
+        (void) fprintf (ctx->errfile, "WARNING: unknown key found\n");
+
+      if ((ctx->options & OPT_PARSE_FULLKEY) && residual_obj != NULL)
+        ret->_residual = residual_obj;
+    }
+  return move_ptr (ret);
+}
+
+void
+free_runtime_spec_schema_config_schema_process_cpu_affinity (runtime_spec_schema_config_schema_process_cpu_affinity *ptr)
+{
+    if (ptr == NULL)
+        return;
+  free (ptr->create_runtime);
+  ptr->create_runtime = NULL;
+  free (ptr->create_container);
+  ptr->create_container = NULL;
+  free (ptr->start_container);
+  ptr->start_container = NULL;
+  free (ptr->exec_runtime);
+  ptr->exec_runtime = NULL;
+  free (ptr->exec_container);
+  ptr->exec_container = NULL;
+  json_object_put (ptr->_residual);
+  ptr->_residual = NULL;
+  free (ptr);
+}
+json_gen_status
+gen_runtime_spec_schema_config_schema_process_cpu_affinity (json_gen_ctx * g, const runtime_spec_schema_config_schema_process_cpu_affinity *ptr, const struct parser_context *ctx, parser_error *err)
+{
+    json_gen_status stat = json_gen_status_ok;
+    *err = NULL;
+    (void) ptr; /* Silence compiler warning.  */
+  stat = json_gen_map_open (g);
+  if (stat != json_gen_status_ok)
+    GEN_SET_ERROR_AND_RETURN (stat, err);
+  if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->create_runtime != NULL))
+    {
+      char *str = "";
+    stat = json_gen_string (g, (const char *) ("createRuntime"), 13 /* strlen ("createRuntime") */);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+    if (ptr != NULL && ptr->create_runtime != NULL)
+        str = ptr->create_runtime;
+    stat = json_gen_string (g, (const char *) (str), strlen (str));
+    if (stat != json_gen_status_ok)
+        GEN_SET_ERROR_AND_RETURN (stat, err);
+  }
+  if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->create_container != NULL))
+    {
+      char *str = "";
+    stat = json_gen_string (g, (const char *) ("createContainer"), 15 /* strlen ("createContainer") */);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+    if (ptr != NULL && ptr->create_container != NULL)
+        str = ptr->create_container;
+    stat = json_gen_string (g, (const char *) (str), strlen (str));
+    if (stat != json_gen_status_ok)
+        GEN_SET_ERROR_AND_RETURN (stat, err);
+  }
+  if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->start_container != NULL))
+    {
+      char *str = "";
+    stat = json_gen_string (g, (const char *) ("startContainer"), 14 /* strlen ("startContainer") */);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+    if (ptr != NULL && ptr->start_container != NULL)
+        str = ptr->start_container;
+    stat = json_gen_string (g, (const char *) (str), strlen (str));
+    if (stat != json_gen_status_ok)
+        GEN_SET_ERROR_AND_RETURN (stat, err);
+  }
+  if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->exec_runtime != NULL))
+    {
+      char *str = "";
+    stat = json_gen_string (g, (const char *) ("execRuntime"), 11 /* strlen ("execRuntime") */);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+    if (ptr != NULL && ptr->exec_runtime != NULL)
+        str = ptr->exec_runtime;
+    stat = json_gen_string (g, (const char *) (str), strlen (str));
+    if (stat != json_gen_status_ok)
+        GEN_SET_ERROR_AND_RETURN (stat, err);
+  }
+  if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->exec_container != NULL))
+    {
+      char *str = "";
+    stat = json_gen_string (g, (const char *) ("execContainer"), 13 /* strlen ("execContainer") */);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+    if (ptr != NULL && ptr->exec_container != NULL)
+        str = ptr->exec_container;
+    stat = json_gen_string (g, (const char *) (str), strlen (str));
+    if (stat != json_gen_status_ok)
+        GEN_SET_ERROR_AND_RETURN (stat, err);
+  }
+  if (ptr != NULL && ptr->_residual != NULL)
+    {
+      stat = gen_json_object_residual (ptr->_residual, g, err);
+      if (json_gen_status_ok != stat)
+          GEN_SET_ERROR_AND_RETURN (stat, err);
+    }
+  stat = json_gen_map_close (g);
+  if (stat != json_gen_status_ok)
+    GEN_SET_ERROR_AND_RETURN (stat, err);
+  return json_gen_status_ok;
+}
+
+runtime_spec_schema_config_schema_process_cpu_affinity *
+clone_runtime_spec_schema_config_schema_process_cpu_affinity (runtime_spec_schema_config_schema_process_cpu_affinity *src)
+{
+    __auto_cleanup (free_runtime_spec_schema_config_schema_process_cpu_affinity) runtime_spec_schema_config_schema_process_cpu_affinity *ret = NULL;
+
+    if (src == NULL)
+      return NULL;
+
+    ret = calloc (1, sizeof (*ret));
+    if (ret == NULL)
+      return NULL;
+  if (src->create_runtime != NULL)
+    {
+      ret->create_runtime = strdup (src->create_runtime);
+      if (ret->create_runtime == NULL)
+        return NULL;
+    }
+  if (src->create_container != NULL)
+    {
+      ret->create_container = strdup (src->create_container);
+      if (ret->create_container == NULL)
+        return NULL;
+    }
+  if (src->start_container != NULL)
+    {
+      ret->start_container = strdup (src->start_container);
+      if (ret->start_container == NULL)
+        return NULL;
+    }
+  if (src->exec_runtime != NULL)
+    {
+      ret->exec_runtime = strdup (src->exec_runtime);
+      if (ret->exec_runtime == NULL)
+        return NULL;
+    }
+  if (src->exec_container != NULL)
+    {
+      ret->exec_container = strdup (src->exec_container);
+      if (ret->exec_container == NULL)
+        return NULL;
+    }
+  return move_ptr (ret);
+}
+
 define_cleaner_function (runtime_spec_schema_config_schema_process_exec_cpu_affinity *, free_runtime_spec_schema_config_schema_process_exec_cpu_affinity)
 
 runtime_spec_schema_config_schema_process_exec_cpu_affinity *
@@ -2830,6 +3081,9 @@ make_runtime_spec_schema_config_schema_process (json_object *tree, const struct 
   }
     }
   } while (0);
+  ret->cpu_affinity = make_runtime_spec_schema_config_schema_process_cpu_affinity (get_val (tree, "cpuAffinity", json_type_object), ctx, err);
+  if (ret->cpu_affinity == NULL && *err != 0)
+    return NULL;
   ret->exec_cpu_affinity = make_runtime_spec_schema_config_schema_process_exec_cpu_affinity (get_val (tree, "execCPUAffinity", json_type_object), ctx, err);
   if (ret->exec_cpu_affinity == NULL && *err != 0)
     return NULL;
@@ -2863,6 +3117,7 @@ make_runtime_spec_schema_config_schema_process (json_object *tree, const struct 
   && strcmp (key_str, "noNewPrivileges")
   && strcmp (key_str, "scheduler")
   && strcmp (key_str, "rlimits")
+  && strcmp (key_str, "cpuAffinity")
   && strcmp (key_str, "execCPUAffinity"))
             {
               unknown_count++;
@@ -2968,6 +3223,11 @@ free_runtime_spec_schema_config_schema_process (runtime_spec_schema_config_schem
     free (ptr->rlimits);
     ptr->rlimits = NULL;
   }
+  if (ptr->cpu_affinity != NULL)
+    {
+      free_runtime_spec_schema_config_schema_process_cpu_affinity (ptr->cpu_affinity);
+      ptr->cpu_affinity = NULL;
+    }
   if (ptr->exec_cpu_affinity != NULL)
     {
       free_runtime_spec_schema_config_schema_process_exec_cpu_affinity (ptr->exec_cpu_affinity);
@@ -3194,6 +3454,15 @@ gen_runtime_spec_schema_config_schema_process (json_gen_ctx * g, const runtime_s
     if (stat != json_gen_status_ok)
       GEN_SET_ERROR_AND_RETURN (stat, err);
   }
+  if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->cpu_affinity != NULL))
+    {
+    stat = json_gen_string (g, (const char *) ("cpuAffinity"), 11 /* strlen ("cpuAffinity") */);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+    stat = gen_runtime_spec_schema_config_schema_process_cpu_affinity (g, ptr != NULL ? ptr->cpu_affinity : NULL, ctx, err);
+    if (stat != json_gen_status_ok)
+      GEN_SET_ERROR_AND_RETURN (stat, err);
+  }
   if ((ctx->options & OPT_GEN_KEY_VALUE) || (ptr != NULL && ptr->exec_cpu_affinity != NULL))
     {
     stat = json_gen_string (g, (const char *) ("execCPUAffinity"), 15 /* strlen ("execCPUAffinity") */);
@@ -3330,6 +3599,12 @@ clone_runtime_spec_schema_config_schema_process (runtime_spec_schema_config_sche
       if (ret->rlimits[i] == NULL)
           return NULL;
     }
+    }
+  if (src->cpu_affinity)
+    {
+      ret->cpu_affinity = clone_runtime_spec_schema_config_schema_process_cpu_affinity (src->cpu_affinity);
+      if (ret->cpu_affinity == NULL)
+        return NULL;
     }
   if (src->exec_cpu_affinity)
     {

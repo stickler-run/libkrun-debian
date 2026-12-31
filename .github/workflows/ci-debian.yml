@@ -1,0 +1,31 @@
+name: ci-debian
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'libkrun/**'
+      - 'libkrunfw/**'
+      - 'crun/**'
+      - 'build.sh'
+      - 'versions.txt'
+      - '.github/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'libkrun/**'
+      - 'libkrunfw/**'
+      - 'crun/**'
+      - 'build.sh'
+      - 'versions.txt'
+      - '.github/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      distro: debian-trixie

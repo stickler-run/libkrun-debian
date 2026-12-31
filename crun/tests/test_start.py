@@ -281,6 +281,31 @@ def test_sd_notify_file():
         return -1
     return 0
 
+def test_sd_notify_symlink():
+    """Verify the notify socket mount is not looked up again by name after it is attached."""
+    if 'SYSTEMD' not in get_crun_feature_string():
+        return (77, "systemd support not compiled in")
+
+    def prepare_rootfs(rootfs):
+        os.makedirs(os.path.join(rootfs, "dir"))
+        os.symlink(".", os.path.join(rootfs, "dir", "x"))
+        os.symlink("dir/x", os.path.join(rootfs, "link"))
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'ls', '/dir']
+    add_all_namespaces(conf)
+    env = dict(os.environ)
+    env["NOTIFY_SOCKET"] = "/link"
+    try:
+        out, _ = run_and_get_output(conf, hide_stderr=True, env=env, command='run', callback_prepare_rootfs=prepare_rootfs)
+    except Exception as e:
+        logger.info("container with a symlinked notify socket failed: %s", e)
+        return -1
+    if "notify" not in str(out):
+        logger.info("notify socket not found: %s", out)
+        return -1
+    return 0
+
 def test_sd_notify_env():
     if 'SYSTEMD' not in get_crun_feature_string():
         return (77, "systemd support not compiled in")
@@ -393,6 +418,23 @@ def test_empty_home():
         if "/" not in str(out):
             return -1
     except Exception as e:
+        return -1
+    return 0
+
+def test_home_passwd_fifo():
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'printenv', 'HOME']
+    add_all_namespaces(conf)
+
+    def prepare(rootfs):
+        passwd = os.path.join(rootfs, "etc/passwd")
+        if os.path.lexists(passwd):
+            os.unlink(passwd)
+        os.mkfifo(passwd)
+
+    out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare)
+    if out != "/":
+        logger.info("expected: `/`, got output: `%s`", out)
         return -1
     return 0
 
@@ -627,6 +669,8 @@ def test_systemd_cgroups_path_def_slice():
         return (77, "systemd support not compiled in")
     if not running_on_systemd():
         return (77, "not running on systemd")
+    if is_rootless() and not is_cgroup_v2_unified():
+        return (77, "rootless with systemd requires cgroup v2")
 
     conf = base_config()
     add_all_namespaces(conf)
@@ -662,11 +706,13 @@ def test_systemd_cgroups_path_def_slice():
     return 0
 
 all_tests = {
+    "home-passwd-fifo" : test_home_passwd_fifo,
     "start" : test_start,
     "start-override-config" : test_start_override_config,
     "run-twice" : test_run_twice,
     "sd-notify" : test_sd_notify,
     "sd-notify-file" : test_sd_notify_file,
+    "sd-notify-symlink": test_sd_notify_symlink,
     "sd-notify-env" : test_sd_notify_env,
     "sd-notify-proxy": test_sd_notify_proxy,
     "listen_pid_env": test_listen_pid_env,

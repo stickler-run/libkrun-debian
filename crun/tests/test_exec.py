@@ -15,9 +15,11 @@
 # You should have received a copy of the GNU General Public License
 # along with crun.  If not, see <http://www.gnu.org/licenses/>.
 
+import ctypes
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -364,6 +366,7 @@ def test_exec_no_new_privs():
     """Set the no new privileges value for the process"""
     conf = base_config()
     conf['process']['args'] = ['/init', 'pause']
+    conf['process']['noNewPrivileges'] = False
     add_all_namespaces(conf)
     conf['process']['capabilities'] = {}
     cid = None
@@ -382,6 +385,107 @@ def test_exec_no_new_privs():
     finally:
         if cid is not None:
             run_crun_command(["delete", "-f", cid])
+    return 0
+
+def test_exec_inherit_no_new_privs():
+    """The exec process inherits noNewPrivileges from the container config"""
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    conf['process']['noNewPrivileges'] = True
+    add_all_namespaces(conf)
+    conf['process']['capabilities'] = {}
+    cid = None
+    tempdir = tempfile.mkdtemp()
+    try:
+        _, cid = run_and_get_output(conf, hide_stderr=True, command='run', detach=True)
+        out = run_crun_command(["exec", cid, "/init", "cat", "/proc/self/status"])
+        proc_status = parse_proc_status(out)
+        if proc_status["NoNewPrivs"] != "1":
+            logger.info("NoNewPrivs is not inherited: %s", proc_status["NoNewPrivs"])
+            return -1
+
+        # An explicit value in the process file is used as is.
+        process_file = os.path.join(tempdir, "process.json")
+        with open(process_file, "w") as f:
+            json.dump({
+                "args": ["/init", "cat", "/proc/self/status"],
+                "cwd": "/",
+                "noNewPrivileges": False
+            }, f)
+        out = run_crun_command(["exec", "--process", process_file, cid])
+        proc_status = parse_proc_status(out)
+        if proc_status["NoNewPrivs"] != "0":
+            logger.info("explicit noNewPrivileges=false is ignored: %s", proc_status["NoNewPrivs"])
+            return -1
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(tempdir)
+    return 0
+
+def test_exec_inherit_rlimits():
+    """The exec process inherits the rlimits from the container config"""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard == resource.RLIM_INFINITY or hard < 16:
+        return (77, "unsuitable RLIMIT_NOFILE hard limit")
+
+    def nofile(args, lower_hard=None):
+        def lower():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, lower_hard), lower_hard))
+        cmd = [get_crun_path(), "--root", get_tests_root_status()] + args
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL,
+                                      preexec_fn=lower if lower_hard else None).decode()
+        for line in out.split("\n"):
+            if line.startswith("Max open files"):
+                return line.split()[3:5]
+        return None
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    conf['process']['rlimits'] = [{"type": "RLIMIT_NOFILE", "soft": hard - 1, "hard": hard - 1}]
+    add_all_namespaces(conf)
+    cid = None
+    tempdir = tempfile.mkdtemp()
+    try:
+        _, cid = run_and_get_output(conf, hide_stderr=True, command='run', detach=True)
+        exec_args = ["exec", cid, "/init", "cat", "/proc/self/limits"]
+
+        got = nofile(exec_args)
+        want = [str(hard - 1), str(hard - 1)]
+        if got != want:
+            logger.info("rlimits are not inherited: got %s, want %s", got, want)
+            return -1
+
+        # A caller whose hard limit is lower than the one of the container
+        # can not raise it, unless it is privileged.
+        got = nofile(exec_args, lower_hard=hard - 2)
+        if not is_rootless():
+            want = [str(hard - 1), str(hard - 1)]
+        else:
+            want = [str(hard - 2), str(hard - 2)]
+        if got != want:
+            logger.info("exec with a lower hard limit: got %s, want %s", got, want)
+            return -1
+
+        # Explicit rlimits in the process file are used as is.
+        process_file = os.path.join(tempdir, "process.json")
+        with open(process_file, "w") as f:
+            json.dump({
+                "args": ["/init", "cat", "/proc/self/limits"],
+                "cwd": "/",
+                "rlimits": [{"type": "RLIMIT_NOFILE", "soft": hard - 1, "hard": hard - 1}]
+            }, f)
+        if is_rootless():
+            try:
+                nofile(["exec", "--process", process_file, cid], lower_hard=hard - 2)
+                logger.info("explicit rlimits above the hard limit are not rejected")
+                return -1
+            except subprocess.CalledProcessError:
+                pass
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(tempdir)
     return 0
 
 def test_exec_write_pid_file():
@@ -430,7 +534,7 @@ def test_exec_cpu_affinity():
                 return parts[1].strip()
         return ""
 
-    def exec_and_get_affinity_mask(cid, exec_cpu_affinity=None):
+    def exec_and_get_affinity_mask(cid, exec_cpu_affinity=None, cpu_affinity=None):
         process_file = os.path.join(tempdir, "process.json")
         with open(process_file, "w") as f:
             process = {
@@ -448,6 +552,8 @@ def test_exec_cpu_affinity():
             }
             if exec_cpu_affinity is not None:
                 process["execCPUAffinity"] = exec_cpu_affinity
+            if cpu_affinity is not None:
+                process["cpuAffinity"] = cpu_affinity
             json.dump(process, f)
 
         out = run_crun_command(["exec", "--process", process_file, cid])
@@ -463,10 +569,13 @@ def test_exec_cpu_affinity():
             logger.info("current cpu mask %s != %s", mask, current_cpu_mask)
             return -1
 
-        mask = exec_and_get_affinity_mask(cid, {"initial" : "0-1"})
-        if mask != "0-1":
-            logger.info("cpu mask %s != 0-1", mask)
-            return -1
+        # Before Linux 6.2, joining a cpuset cgroup resets the CPU affinity,
+        # so without "final" the initial one is not kept.
+        if kernel_version_at_least(6, 2):
+            mask = exec_and_get_affinity_mask(cid, {"initial" : "0-1"})
+            if mask != "0-1":
+                logger.info("cpu mask %s != 0-1", mask)
+                return -1
 
         mask = exec_and_get_affinity_mask(cid, {"final" : "0-2"})
         if mask != "0-2":
@@ -477,12 +586,42 @@ def test_exec_cpu_affinity():
         if mask != "0-3":
             logger.info("cpu mask %s != 0-3", mask)
             return -1
+
+        mask = exec_and_get_affinity_mask(cid, {"final" : "0"}, {"execRuntime" : "1", "execContainer" : "0-2"})
+        if mask != "0-2":
+            logger.info("cpu mask %s != 0-2", mask)
+            return -1
         return 0
     finally:
         if cid is not None:
             run_crun_command(["delete", "-f", cid])
         shutil.rmtree(tempdir)
     return 0
+
+def test_exec_cpu_affinity_from_config():
+    if len(os.sched_getaffinity(0)) < 4:
+        return 77
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    conf['process']['cpuAffinity'] = {"execRuntime" : "1", "execContainer" : "0-2"}
+    add_all_namespaces(conf)
+    cid = None
+    try:
+        _, cid = run_and_get_output(conf, hide_stderr=True, command='run', detach=True)
+        out = run_crun_command(["exec", cid, "/init", "cat", "/proc/self/status"])
+        mask = ""
+        for l in out.split("\n"):
+            parts = l.split(":")
+            if parts[0] == "Cpus_allowed_list":
+                mask = parts[1].strip()
+        if mask != "0-2":
+            logger.info("cpu mask %s != 0-2", mask)
+            return -1
+        return 0
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
 
 def test_exec_getpgrp():
     conf = base_config()
@@ -823,6 +962,58 @@ def test_exec_oom_score_adj():
             run_crun_command(["delete", "-f", cid])
         shutil.rmtree(tempdir)
 
+def test_exec_created_userns_no_cap_sys_ptrace():
+    """Run crun as root without CAP_SYS_PTRACE, in a user namespace where the
+    container root is mapped to a different host user, so that the init
+    changes its credentials.  Creating a container with an idmapped mount
+    and executing a process in it before it is started both require access
+    to /proc files of the init."""
+    if is_rootless():
+        return (77, "requires root privileges")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def drop_cap_sys_ptrace():
+        PR_CAPBSET_DROP = 24
+        CAP_SYS_PTRACE = 19
+        if libc.prctl(PR_CAPBSET_DROP, CAP_SYS_PTRACE, 0, 0, 0) < 0:
+            raise OSError(ctypes.get_errno(), "prctl (PR_CAPBSET_DROP)")
+
+    conf = base_config()
+    conf['process']['args'] = ['/init', 'pause']
+    add_all_namespaces(conf, userns=True)
+    mapping = [{"containerID": 0, "hostID": 1, "size": 10}]
+    conf['linux']['uidMappings'] = mapping
+    conf['linux']['gidMappings'] = mapping
+
+    source_dir = tempfile.mkdtemp(dir=get_tests_root())
+    cid = None
+    try:
+        if subprocess.call([get_init_path(), "check-feature", "idmapped-mounts", source_dir]) == 0:
+            conf['mounts'].append({"destination": "/foo", "type": "bind", "source": source_dir,
+                                   "options": ["bind", "ro", "idmap"]})
+
+        with tempfile.TemporaryFile() as out:
+            proc, id_container = run_and_get_output(conf, command='create', chown_rootfs_to=1, use_popen=True,
+                                                    stdin_dev_null=True, stdout=out, preexec_fn=drop_cap_sys_ptrace)
+            if proc.wait(timeout=30) != 0:
+                out.seek(0)
+                logger.info("create failed: %s", out.read().decode('utf-8', errors='ignore'))
+                return -1
+            cid = id_container
+
+        args = [get_crun_path(), "--root", get_tests_root_status(), "exec", cid, "/init", "true"]
+        subprocess.check_output(args, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                close_fds=False, preexec_fn=drop_cap_sys_ptrace)
+    except subprocess.CalledProcessError as e:
+        logger.info("command failed: %s", e.output.decode('utf-8', errors='ignore') if e.output else e)
+        return -1
+    finally:
+        if cid is not None:
+            run_crun_command(["delete", "-f", cid])
+        shutil.rmtree(source_dir)
+    return 0
+
 all_tests = {
     "exec" : test_exec,
     "exec-not-exists" : test_exec_not_exists,
@@ -833,10 +1024,13 @@ all_tests = {
     "exec-add-environment_variable" : test_exec_add_env,
     "exec-set-user-with-uid-gid" : test_exec_set_user,
     "exec_add_no_new_privileges" : test_exec_no_new_privs,
+    "exec_inherit_no_new_privileges" : test_exec_inherit_no_new_privs,
+    "exec-inherit-rlimits" : test_exec_inherit_rlimits,
     "exec_write_pid_file" : test_exec_write_pid_file,
     "exec_populate_home_env_from_process_uid" : test_exec_populate_home_env_from_process_uid,
     "exec-test-uid-tty": test_uid_tty,
     "exec-cpu-affinity": test_exec_cpu_affinity,
+    "exec-cpu-affinity-from-config": test_exec_cpu_affinity_from_config,
     "exec-getpgrp": test_exec_getpgrp,
     "exec-session-keyring": test_exec_session_keyring,
     "exec-help" : test_exec_help,
@@ -848,6 +1042,7 @@ all_tests = {
     "exec-exit-code" : test_exec_exit_code,
     "exec-dev-null-reopened" : test_exec_dev_null_reopened,
     "exec-oom-score-adj" : test_exec_oom_score_adj,
+    "exec-created-userns-no-cap-sys-ptrace" : test_exec_created_userns_no_cap_sys_ptrace,
 }
 
 if __name__ == "__main__":

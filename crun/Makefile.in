@@ -144,7 +144,8 @@ am__EXEEXT_1 = tests/tests_libcrun_utils$(EXEEXT) \
 	tests/tests_libcrun_mount_flags$(EXEEXT) \
 	tests/tests_libcrun_chroot_realpath$(EXEEXT) \
 	tests/tests_libcrun_seccomp_notify$(EXEEXT) \
-	tests/tests_libcrun_cgroup$(EXEEXT)
+	tests/tests_libcrun_cgroup$(EXEEXT) \
+	tests/tests_libcrun_ebpf_devices$(EXEEXT)
 @BUILD_STATIC_TESTS_TRUE@am__EXEEXT_2 = tests/init$(EXEEXT)
 PROGRAMS = $(bin_PROGRAMS) $(noinst_PROGRAMS)
 am__vpath_adj_setup = srcdirstrip=`echo "$(srcdir)" | sed 's|.|.|g'`;
@@ -397,6 +398,14 @@ tests_tests_libcrun_custom_handler_LINK = $(LIBTOOL) $(AM_V_lt) \
 	--tag=CC $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=link \
 	$(CCLD) $(tests_tests_libcrun_custom_handler_CFLAGS) $(CFLAGS) \
 	$(tests_tests_libcrun_custom_handler_LDFLAGS) $(LDFLAGS) -o $@
+am_tests_tests_libcrun_ebpf_devices_OBJECTS = tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.$(OBJEXT)
+tests_tests_libcrun_ebpf_devices_OBJECTS =  \
+	$(am_tests_tests_libcrun_ebpf_devices_OBJECTS)
+tests_tests_libcrun_ebpf_devices_DEPENDENCIES = $(am__DEPENDENCIES_2)
+tests_tests_libcrun_ebpf_devices_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC \
+	$(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=link $(CCLD) \
+	$(tests_tests_libcrun_ebpf_devices_CFLAGS) $(CFLAGS) \
+	$(tests_tests_libcrun_ebpf_devices_LDFLAGS) $(LDFLAGS) -o $@
 am_tests_tests_libcrun_errors_OBJECTS =  \
 	tests/tests_libcrun_errors-tests_libcrun_errors.$(OBJEXT)
 tests_tests_libcrun_errors_OBJECTS =  \
@@ -596,6 +605,7 @@ am__depfiles_remade = lua/$(DEPDIR)/luacrun_la-lua_crun.Plo \
 	tests/$(DEPDIR)/tests_libcrun_cgroup-tests_libcrun_cgroup.Po \
 	tests/$(DEPDIR)/tests_libcrun_chroot_realpath-tests_libcrun_chroot_realpath.Po \
 	tests/$(DEPDIR)/tests_libcrun_custom_handler-tests_libcrun_custom_handler.Po \
+	tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Po \
 	tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Po \
 	tests/$(DEPDIR)/tests_libcrun_fuzzer-tests_libcrun_fuzzer.Po \
 	tests/$(DEPDIR)/tests_libcrun_intelrdt-tests_libcrun_intelrdt.Po \
@@ -632,6 +642,7 @@ SOURCES = $(libcrun_la_SOURCES) $(libcrun_testing_la_SOURCES) \
 	$(tests_tests_libcrun_cgroup_SOURCES) \
 	$(tests_tests_libcrun_chroot_realpath_SOURCES) \
 	$(tests_tests_libcrun_custom_handler_SOURCES) \
+	$(tests_tests_libcrun_ebpf_devices_SOURCES) \
 	$(tests_tests_libcrun_errors_SOURCES) \
 	$(tests_tests_libcrun_fuzzer_SOURCES) \
 	$(tests_tests_libcrun_intelrdt_SOURCES) \
@@ -650,6 +661,7 @@ DIST_SOURCES = $(am__libcrun_la_SOURCES_DIST) \
 	$(tests_tests_libcrun_cgroup_SOURCES) \
 	$(tests_tests_libcrun_chroot_realpath_SOURCES) \
 	$(tests_tests_libcrun_custom_handler_SOURCES) \
+	$(tests_tests_libcrun_ebpf_devices_SOURCES) \
 	$(tests_tests_libcrun_errors_SOURCES) \
 	$(tests_tests_libcrun_fuzzer_SOURCES) \
 	$(tests_tests_libcrun_intelrdt_SOURCES) \
@@ -1241,7 +1253,7 @@ EXTRA_DIST = COPYING COPYING.libcrun README.md NEWS SECURITY.md \
 	$(am__append_5) $(PYTHON_TESTS) tests/run_rootless_systemd.sh \
 	tests/tests_utils.py tests/tap.h build-aux/git-version-gen \
 	src/libcrun/signals.perf src/libcrun/mount_flags.perf
-UNIT_TESTS = tests/tests_libcrun_utils tests/tests_libcrun_ring_buffer tests/tests_libcrun_errors tests/tests_libcrun_intelrdt tests/tests_libcrun_terminal tests/tests_libcrun_custom_handler tests/tests_libcrun_linux tests/tests_libcrun_signals tests/tests_libcrun_mount_flags tests/tests_libcrun_chroot_realpath tests/tests_libcrun_seccomp_notify tests/tests_libcrun_cgroup
+UNIT_TESTS = tests/tests_libcrun_utils tests/tests_libcrun_ring_buffer tests/tests_libcrun_errors tests/tests_libcrun_intelrdt tests/tests_libcrun_terminal tests/tests_libcrun_custom_handler tests/tests_libcrun_linux tests/tests_libcrun_signals tests/tests_libcrun_mount_flags tests/tests_libcrun_chroot_realpath tests/tests_libcrun_seccomp_notify tests/tests_libcrun_cgroup tests/tests_libcrun_ebpf_devices
 TESTS_LDADD = libcrun_testing.la $(FOUND_LIBS) $(JSON_C_LIBS)
 tests_init_LDADD = 
 tests_init_LDFLAGS = -static-libgcc -all-static
@@ -1302,6 +1314,10 @@ tests_tests_libcrun_cgroup_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/liboci
 tests_tests_libcrun_cgroup_SOURCES = tests/tests_libcrun_cgroup.c
 tests_tests_libcrun_cgroup_LDADD = $(TESTS_LDADD)
 tests_tests_libcrun_cgroup_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_ebpf_devices_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_ebpf_devices_SOURCES = tests/tests_libcrun_ebpf_devices.c
+tests_tests_libcrun_ebpf_devices_LDADD = $(TESTS_LDADD)
+tests_tests_libcrun_ebpf_devices_LDFLAGS = $(crun_LDFLAGS)
 TEST_EXTENSIONS = .py
 PY_LOG_COMPILER = $(PYTHON)
 
@@ -1928,6 +1944,12 @@ tests/tests_libcrun_custom_handler-tests_libcrun_custom_handler.$(OBJEXT):  \
 tests/tests_libcrun_custom_handler$(EXEEXT): $(tests_tests_libcrun_custom_handler_OBJECTS) $(tests_tests_libcrun_custom_handler_DEPENDENCIES) $(EXTRA_tests_tests_libcrun_custom_handler_DEPENDENCIES) tests/$(am__dirstamp)
 	@rm -f tests/tests_libcrun_custom_handler$(EXEEXT)
 	$(AM_V_CCLD)$(tests_tests_libcrun_custom_handler_LINK) $(tests_tests_libcrun_custom_handler_OBJECTS) $(tests_tests_libcrun_custom_handler_LDADD) $(LIBS)
+tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.$(OBJEXT):  \
+	tests/$(am__dirstamp) tests/$(DEPDIR)/$(am__dirstamp)
+
+tests/tests_libcrun_ebpf_devices$(EXEEXT): $(tests_tests_libcrun_ebpf_devices_OBJECTS) $(tests_tests_libcrun_ebpf_devices_DEPENDENCIES) $(EXTRA_tests_tests_libcrun_ebpf_devices_DEPENDENCIES) tests/$(am__dirstamp)
+	@rm -f tests/tests_libcrun_ebpf_devices$(EXEEXT)
+	$(AM_V_CCLD)$(tests_tests_libcrun_ebpf_devices_LINK) $(tests_tests_libcrun_ebpf_devices_OBJECTS) $(tests_tests_libcrun_ebpf_devices_LDADD) $(LIBS)
 tests/tests_libcrun_errors-tests_libcrun_errors.$(OBJEXT):  \
 	tests/$(am__dirstamp) tests/$(DEPDIR)/$(am__dirstamp)
 
@@ -2111,6 +2133,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_cgroup-tests_libcrun_cgroup.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_chroot_realpath-tests_libcrun_chroot_realpath.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_custom_handler-tests_libcrun_custom_handler.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_fuzzer-tests_libcrun_fuzzer.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@tests/$(DEPDIR)/tests_libcrun_intelrdt-tests_libcrun_intelrdt.Po@am__quote@ # am--include-marker
@@ -3048,6 +3071,20 @@ tests/tests_libcrun_custom_handler-tests_libcrun_custom_handler.obj: tests/tests
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(tests_tests_libcrun_custom_handler_CFLAGS) $(CFLAGS) -c -o tests/tests_libcrun_custom_handler-tests_libcrun_custom_handler.obj `if test -f 'tests/tests_libcrun_custom_handler.c'; then $(CYGPATH_W) 'tests/tests_libcrun_custom_handler.c'; else $(CYGPATH_W) '$(srcdir)/tests/tests_libcrun_custom_handler.c'; fi`
 
+tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.o: tests/tests_libcrun_ebpf_devices.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(tests_tests_libcrun_ebpf_devices_CFLAGS) $(CFLAGS) -MT tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.o -MD -MP -MF tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Tpo -c -o tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.o `test -f 'tests/tests_libcrun_ebpf_devices.c' || echo '$(srcdir)/'`tests/tests_libcrun_ebpf_devices.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Tpo tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='tests/tests_libcrun_ebpf_devices.c' object='tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(tests_tests_libcrun_ebpf_devices_CFLAGS) $(CFLAGS) -c -o tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.o `test -f 'tests/tests_libcrun_ebpf_devices.c' || echo '$(srcdir)/'`tests/tests_libcrun_ebpf_devices.c
+
+tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.obj: tests/tests_libcrun_ebpf_devices.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(tests_tests_libcrun_ebpf_devices_CFLAGS) $(CFLAGS) -MT tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.obj -MD -MP -MF tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Tpo -c -o tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.obj `if test -f 'tests/tests_libcrun_ebpf_devices.c'; then $(CYGPATH_W) 'tests/tests_libcrun_ebpf_devices.c'; else $(CYGPATH_W) '$(srcdir)/tests/tests_libcrun_ebpf_devices.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Tpo tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='tests/tests_libcrun_ebpf_devices.c' object='tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(tests_tests_libcrun_ebpf_devices_CFLAGS) $(CFLAGS) -c -o tests/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.obj `if test -f 'tests/tests_libcrun_ebpf_devices.c'; then $(CYGPATH_W) 'tests/tests_libcrun_ebpf_devices.c'; else $(CYGPATH_W) '$(srcdir)/tests/tests_libcrun_ebpf_devices.c'; fi`
+
 tests/tests_libcrun_errors-tests_libcrun_errors.o: tests/tests_libcrun_errors.c
 @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(tests_tests_libcrun_errors_CFLAGS) $(CFLAGS) -MT tests/tests_libcrun_errors-tests_libcrun_errors.o -MD -MP -MF tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Tpo -c -o tests/tests_libcrun_errors-tests_libcrun_errors.o `test -f 'tests/tests_libcrun_errors.c' || echo '$(srcdir)/'`tests/tests_libcrun_errors.c
 @am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Tpo tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Po
@@ -3621,6 +3658,13 @@ tests/tests_libcrun_cgroup.log: tests/tests_libcrun_cgroup$(EXEEXT)
 	--log-file $$b.log --trs-file $$b.trs \
 	$(am__common_driver_flags) $(AM_LOG_DRIVER_FLAGS) $(LOG_DRIVER_FLAGS) -- $(LOG_COMPILE) \
 	"$$tst" $(AM_TESTS_FD_REDIRECT)
+tests/tests_libcrun_ebpf_devices.log: tests/tests_libcrun_ebpf_devices$(EXEEXT)
+	@p='tests/tests_libcrun_ebpf_devices$(EXEEXT)'; \
+	b='tests/tests_libcrun_ebpf_devices'; \
+	$(am__check_pre) $(LOG_DRIVER) --test-name "$$f" \
+	--log-file $$b.log --trs-file $$b.trs \
+	$(am__common_driver_flags) $(AM_LOG_DRIVER_FLAGS) $(LOG_DRIVER_FLAGS) -- $(LOG_COMPILE) \
+	"$$tst" $(AM_TESTS_FD_REDIRECT)
 .py.log:
 	@p='$<'; \
 	$(am__set_b); \
@@ -4027,6 +4071,7 @@ distclean: distclean-recursive
 	-rm -f tests/$(DEPDIR)/tests_libcrun_cgroup-tests_libcrun_cgroup.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_chroot_realpath-tests_libcrun_chroot_realpath.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_custom_handler-tests_libcrun_custom_handler.Po
+	-rm -f tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_fuzzer-tests_libcrun_fuzzer.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_intelrdt-tests_libcrun_intelrdt.Po
@@ -4190,6 +4235,7 @@ maintainer-clean: maintainer-clean-recursive
 	-rm -f tests/$(DEPDIR)/tests_libcrun_cgroup-tests_libcrun_cgroup.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_chroot_realpath-tests_libcrun_chroot_realpath.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_custom_handler-tests_libcrun_custom_handler.Po
+	-rm -f tests/$(DEPDIR)/tests_libcrun_ebpf_devices-tests_libcrun_ebpf_devices.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_errors-tests_libcrun_errors.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_fuzzer-tests_libcrun_fuzzer.Po
 	-rm -f tests/$(DEPDIR)/tests_libcrun_intelrdt-tests_libcrun_intelrdt.Po
