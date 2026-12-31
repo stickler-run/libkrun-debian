@@ -31,7 +31,7 @@ build_pkg() {
   (
     cd "/src/$pkg"
     dpkg-checkbuilddeps
-    dpkg-buildpackage -us -uc -b
+    dpkg-buildpackage -us -uc -b -j"$(nproc)"
   )
 }
 
@@ -64,10 +64,12 @@ build_pkg crun
 
 echo "==> Installing built crun and running smoke tests"
 dpkg -i /src/crun_*.deb
-crun --version
-crun --version | grep -q '+LIBKRUN'
+crun --version > /tmp/crun-version
+cat /tmp/crun-version
+grep -q '+LIBKRUN' /tmp/crun-version
 [ "$(readlink -f /usr/bin/krun)" = "/usr/bin/crun" ]
-krun --version | head -1
+krun --version > /tmp/krun-version
+head -1 /tmp/krun-version
 dpkg-deb -I /src/crun_*.deb | grep -E '^(Package|Version|Depends):'
 
 echo "==> Collecting artifacts"
