@@ -15,7 +15,8 @@ paths redirect to releases across multiple repositories.
 - Store `.deb` binaries in each source repository's GitHub Releases; GitHub
   Pages stores only APT metadata (keyring, indexes, signatures, manifest).
 - Aggregate packages from this repository and other repositories (for
-  example `linux-azure-repo`) into one APT repository with per-suite indexes.
+  example `benalbrecht/stickler`) into one APT repository with per-suite
+  indexes.
 - Keep signing keys and publishing credentials out of pull-request and
   ordinary build jobs.
 
@@ -43,7 +44,7 @@ pipeline: an `apt-build-sign` job in the `apt-publish` environment with the
 signing key, followed by an `apt-deploy` job in the `github-pages`
 environment with `pages: write` and `id-token: write` but no signing key.
 
-Other package repositories (such as `linux-azure-repo`) need a release
+Other package repositories (such as `benalbrecht/stickler`) need a release
 workflow that creates a GitHub Release with their `.deb` assets and
 dispatches `apt-repo`; they do not own or deploy the Pages site.
 
@@ -156,10 +157,10 @@ For example:
 
 ```
 pool/krun/trixie-crun-1.32-1/crun_1.32-1~bpo13+1+libkrun1_amd64.deb
-pool/linux-azure/trixie-linux-azure-6.8/linux-azure_6.8-1_amd64.deb
+pool/stickler/v0.1.0/stickler_0.1.0_amd64.deb
 ```
 
-`<repo-id>` is a short configured identifier (`krun`, `linux-azure`, ...);
+`<repo-id>` is a short configured identifier (`krun`, `stickler`, ...);
 including it prevents collisions between repositories and tags.
 
 ### Redirecting pool URLs to releases
@@ -168,9 +169,9 @@ Use a Cloudflare Redirect Rule per source repository (recommended; simple
 and keeps repository mappings independent):
 
 - `https://apt.stickler.run/pool/krun/*/*.deb` redirects to
-  `https://github.com/<owner>/<libkrun-repo>/releases/download/${1}/${2}.deb`
-- `https://apt.stickler.run/pool/linux-azure/*/*.deb` redirects to
-  `https://github.com/<owner>/<linux-azure-repo>/releases/download/${1}/${2}.deb`
+  `https://github.com/stickler-run/libkrun-debian/releases/download/${1}/${2}.deb`
+- `https://apt.stickler.run/pool/stickler/*/*.deb` redirects to
+  `https://github.com/benalbrecht/stickler/releases/download/${1}/${2}.deb`
 
 The first wildcard captures the release tag and the second captures the
 asset filename without `.deb`. APT follows the HTTP 302 to the GitHub
@@ -232,8 +233,10 @@ the single-repository Stickler setup are:
   download release assets; GitHub Release assets are not subject to Pages
   storage limits.
 - Give each repository a release workflow that uploads its `.deb` assets to
-  a GitHub Release and dispatches `apt-repo`; `linux-azure-repo` needs no
-  other integration work.
+  a GitHub Release and dispatches `apt-repo`; `benalbrecht/stickler` needs no
+  other integration work. Stickler's `stable`/`testing` suites use the
+  prerelease tag rule in `config/repos.json` (`v*` without `-` to `stable`,
+  tags with `-` to `testing`).
 
 ## Implementation order
 
@@ -247,7 +250,7 @@ the single-repository Stickler setup are:
    workflow adapted from Stickler; configure the custom domain, Cloudflare
    redirect rules, environments, and signing key; test dry-run signing and
    `--rebuild`.
-4. Add the release workflow and `repo-id` mapping for `linux-azure-repo`,
-   then verify both repositories' packages appear in the same suite index.
+4. Add the release workflow and `repo-id` mapping for `benalbrecht/stickler`,
+   then verify both repositories' packages appear in the APT repository.
 5. Add caching and arm64 runners if build time or architecture coverage
    requires them.
