@@ -14,13 +14,14 @@ manifest, and `build.sh` builds the packages in dependency order.
 
 Branch rules:
 
-- Make upstream and packaging updates on `main` first, then port the same
-  upstream source delta to `ubuntu-26.04` and adapt that branch's `debian/`
-  files, changelogs, `README.md`, and `versions.txt`.
+- Make all upstream and packaging changes on `main` first, then merge
+  `main` into `ubuntu-26.04` and resolve the packaging and docs conflicts in
+  favor of the Ubuntu-specific files while carrying over upstream source
+  changes.
 - Keep branch-specific differences in `debian/` and the version/docs files.
   Upstream source trees should otherwise match between branches.
-- `ubuntu-26.04` is published. Do not rewrite its history with a rebase or
-  force-push; merge or cherry-pick forward from `main`.
+- `ubuntu-26.04` is published. Do not rewrite its history; merge `main` into
+  it when bringing over changes.
 - Update `versions.txt` and the package table in `README.md` whenever a
   version changes.
 
@@ -130,9 +131,11 @@ On `ubuntu-26.04`:
      Rebase a patch if it no longer applies.
    - Update the top `debian/changelog` entry, `versions.txt`, and `README.md`.
 4. Build and smoke-test on `main` in a trixie chroot.
-5. Port the same source delta to `ubuntu-26.04`, adapt its `debian/` files and
-   version/docs files, and build in a resolute chroot.
-6. Commit on `main` first, then on `ubuntu-26.04`. Push only when requested.
+5. Merge `main` into `ubuntu-26.04`, resolve conflicts by keeping the
+   Ubuntu-specific `debian/`, `README.md`, and `versions.txt`, and build in a
+   resolute chroot.
+6. Push `main` first, then merge and push `ubuntu-26.04`. Push only when
+   requested.
 
 ## Local build and verification
 

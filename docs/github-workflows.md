@@ -58,8 +58,9 @@ dispatches `apt-repo`; they do not own or deploy the Pages site.
 Keep separate branches for the two distributions. Debian and Ubuntu need
 different static `debian/control` and `debian/rules` settings (Rust version,
 blake3 mode) and different changelog versions/distributions. Use `main` as
-the source of truth for upstream source updates and cherry-pick or merge the
-source-only delta forward into `ubuntu-26.04`.
+the source of truth for all changes and merge `main` into `ubuntu-26.04`
+when updating it; resolve packaging/docs conflicts in favor of the
+Ubuntu-specific files.
 
 ### Release tags
 
