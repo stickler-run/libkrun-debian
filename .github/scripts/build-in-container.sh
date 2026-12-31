@@ -70,7 +70,7 @@ grep -q '+LIBKRUN' /tmp/crun-version
 [ "$(readlink -f /usr/bin/krun)" = "/usr/bin/crun" ]
 krun --version > /tmp/krun-version
 head -1 /tmp/krun-version
-dpkg-deb -I /src/crun_*.deb | grep -E '^(Package|Version|Depends):'
+dpkg-deb -I /src/crun_*.deb | grep -E '^ ?(Package|Version|Depends):'
 
 echo "==> Collecting artifacts"
 mkdir -p /src/dist
