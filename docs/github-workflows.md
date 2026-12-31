@@ -156,11 +156,11 @@ Filename: pool/<repo-id>/<tag>/<asset>.deb
 For example:
 
 ```
-pool/krun/trixie-crun-1.32-1/crun_1.32-1~bpo13+1+libkrun1_amd64.deb
+pool/libkrun-debian/trixie-crun-1.32-1/crun_1.32-1~bpo13+1+libkrun1_amd64.deb
 pool/stickler/v0.1.0/stickler_0.1.0_amd64.deb
 ```
 
-`<repo-id>` is a short configured identifier (`krun`, `stickler`, ...);
+`<repo-id>` is a short configured identifier (`libkrun-debian`, `stickler`, ...);
 including it prevents collisions between repositories and tags.
 
 ### Redirecting pool URLs to releases
@@ -168,7 +168,7 @@ including it prevents collisions between repositories and tags.
 Use a Cloudflare Redirect Rule per source repository (recommended; simple
 and keeps repository mappings independent):
 
-- `https://apt.stickler.run/pool/krun/*/*.deb` redirects to
+- `https://apt.stickler.run/pool/libkrun-debian/*/*.deb` redirects to
   `https://github.com/stickler-run/libkrun-debian/releases/download/${1}/${2}.deb`
 - `https://apt.stickler.run/pool/stickler/*/*.deb` redirects to
   `https://github.com/benalbrecht/stickler/releases/download/${1}/${2}.deb`
