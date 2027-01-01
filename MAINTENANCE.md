@@ -139,6 +139,24 @@ On `ubuntu-26.04`:
 
 ## Local build and verification
 
+### Container build (matches CI)
+
+Run `.github/scripts/build-in-container.sh <distro> [packages]` inside a
+`debian:trixie` or `ubuntu:26.04` container:
+
+```sh
+docker run --rm -v "$PWD:/src" -w /src debian:trixie \
+  bash /src/.github/scripts/build-in-container.sh debian-trixie all
+```
+
+Supported `packages` values: `all` (default), `libkrunfw`, `libkrun`, or
+`crun`. When building `crun` alone, the script configures
+`https://repo.stickler.run` for the target suite (`trixie` or `resolute`,
+component `main`) and installs `libkrun1`, `libkrun-dev`, and `libkrunfw5`
+instead of recompiling the kernel and Rust stack.
+
+### Manual chroot build
+
 Create a chroot with `mmdebstrap` for the target release, bind-mount
 `/proc`, `/sys`, `/dev`, and `/dev/pts` into it, and install each package's
 Build-Depends from its `debian/control`. On Ubuntu 26.04, `/proc` must be
@@ -157,12 +175,24 @@ Use `dpkg-checkbuilddeps` before each build, then
 but does not install `libkrun-dev` between the libkrun and crun builds, so
 install the libkrun packages before invoking it on a clean machine.
 
-Smoke checks after installing the packages:
+### Smoke & workflow checks
+
+After installing the packages:
 
 ```sh
 crun --version                 # must include +LIBKRUN (and +WASM:wasmedge on amd64/arm64)
 readlink -f /usr/bin/krun      # must resolve to /usr/bin/crun
+ldd -r /usr/bin/crun           # verify shared library linkage
 dpkg-deb -I crun_*.deb         # check libkrun1 and libkrunfw5 in Depends
+```
+
+Local script and workflow contract checks (also run by `ci-debian.yml` and
+`ci-ubuntu.yml`):
+
+```sh
+shellcheck -S warning .github/scripts/build-in-container.sh
+shellcheck -s sh build.sh
+python3 -m unittest discover -s tests -v
 ```
 
 The full upstream test suites are not runnable in an unprivileged chroot or
@@ -170,14 +200,46 @@ ordinary CI runner: crun's suite needs privileged container operations, and
 libkrun's tests need KVM. crun's `dh_auto_test` runs the suite during the
 build and ignores failures by design.
 
+## CI and automated releases
+
+- **CI (`ci-debian.yml` on `main`, `ci-ubuntu.yml` on `ubuntu-26.04`):** runs
+  the fast `lint` job (`shellcheck` + `tests/test_workflows.py`) and calls
+  `build-packages.yml` across `amd64` (`ubuntu-26.04`) and `arm64`
+  (`ubuntu-26.04-arm`). Superseded pull-request runs are cancelled
+  automatically. Both workflows also accept a `workflow_dispatch` `packages`
+  input (`all`, `libkrunfw`, `libkrun`, or `crun`).
+- **Release (`release.yml`):** triggers on `trixie-*` and `resolute-*` tags
+  (and supports dry runs via `workflow_dispatch`):
+  - **Full-stack tag** (e.g. `trixie-2027.01.01`, `resolute-2027.01.01`):
+    builds `libkrunfw`, `libkrun`, and `crun` together (`packages=all`). Use
+    a full-stack tag for the first release of a suite or whenever ABI/kernel
+    versions change together.
+  - **Single-package tag** (e.g. `trixie-crun-1.32-1`,
+    `resolute-libkrun-1.19.8-1`, `trixie-libkrunfw-5.6.5-1`): builds only the
+    named package (`crun` pulls `libkrun1`/`libkrun-dev`/`libkrunfw5` from
+    `https://repo.stickler.run`).
+  - **Prerelease channel:** tags ending in `-(rc|beta|alpha)[0-9.-]*` are
+    marked `--prerelease` on GitHub and dispatched to the `prerelease` APT
+    component instead of `main`.
+  - **Tag format:** must be a URL-safe single path segment (no `/` or `~`;
+    keep the real Debian version in `debian/changelog`).
+  - **Publishing:** `release.yml` builds `amd64` + `arm64`, generates
+    `SHA256SUMS`, attests build provenance, creates an idempotent GitHub
+    Release, and dispatches `stickler-run/apt-repo` (`event_type: publish`)
+    via the `apt-publish` environment (`APT_REPO_DISPATCH_TOKEN`). It queries
+    the actual published GitHub Release asset filenames via `gh release view`
+    so GitHub's `~`/`+` → `.` filename rewrites match.
+
 ## Release checklist
 
 - [ ] Upstream source and signature verified.
 - [ ] Existing patches apply to the new source.
 - [ ] `debian/changelog`, `versions.txt`, and `README.md` updated on the
       branch.
-- [ ] `dpkg-checkbuilddeps` and a clean build pass in the target chroot.
-- [ ] Smoke checks pass (`crun --version` shows `+LIBKRUN`, `krun` symlink,
-      package dependencies).
-- [ ] `main` (Debian) was built before `ubuntu-26.04`.
-- [ ] `.deb`, `.changes`, and `.buildinfo` artifacts collected for release.
+- [ ] `ci-debian` (on `main`) and `ci-ubuntu` (on `ubuntu-26.04`) are green
+      for both `amd64` and `arm64`.
+- [ ] Tag and push `trixie-*` from `main`, wait for `stickler-run/apt-repo`
+      `apt-deploy` to finish, then tag and push `resolute-*` from
+      `ubuntu-26.04`.
+- [ ] Verify `https://repo.stickler.run/manifest.txt` and `apt-get update`
+      on target hosts.
