@@ -9,6 +9,7 @@ on:
       - 'crun/**'
       - 'build.sh'
       - 'versions.txt'
+      - 'tests/**'
       - '.github/**'
   pull_request:
     branches: [ubuntu-26.04]
@@ -18,14 +19,48 @@ on:
       - 'crun/**'
       - 'build.sh'
       - 'versions.txt'
+      - 'tests/**'
       - '.github/**'
   workflow_dispatch:
+    inputs:
+      packages:
+        description: "Packages to build (all, libkrunfw, libkrun, or crun)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - libkrunfw
+          - libkrun
+          - crun
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-ubuntu-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  lint:
+    name: Lint Scripts & Workflows
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run ShellCheck and workflow contract tests
+        run: |
+          set -euo pipefail
+          shellcheck -S warning .github/scripts/build-in-container.sh
+          shellcheck -s sh build.sh
+          python3 -m unittest discover -s tests -v
+
   build:
     uses: ./.github/workflows/build-packages.yml
     with:
       distro: ubuntu-26.04
+      packages: ${{ inputs.packages || 'all' }}

@@ -1,0 +1,254 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "trixie-*"
+      - "resolute-*"
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: "Dry-run target distro"
+        required: true
+        type: choice
+        default: debian-trixie
+        options:
+          - debian-trixie
+          - ubuntu-26.04
+      packages:
+        description: "Dry-run package selection"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - libkrunfw
+          - libkrun
+          - crun
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      suite: ${{ steps.resolve.outputs.suite }}
+      distro: ${{ steps.resolve.outputs.distro }}
+      packages: ${{ steps.resolve.outputs.packages }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      apt_component: ${{ steps.resolve.outputs.apt_component }}
+      is_tag_push: ${{ steps.resolve.outputs.is_tag_push }}
+    steps:
+      - name: Resolve suite, distro, packages, and channel
+        id: resolve
+        env:
+          INPUT_DISTRO: ${{ inputs.distro }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            is_tag_push="true"
+            tag="${GITHUB_REF_NAME}"
+            case "$tag" in
+              "" | *[!0-9A-Za-z._+-]*)
+                echo "error: invalid release tag '${tag}' (must be a URL-safe single path segment)" >&2
+                exit 1
+                ;;
+            esac
+            case "$tag" in
+              trixie-*)
+                suite="trixie"
+                distro="debian-trixie"
+                rest="${tag#trixie-}"
+                ;;
+              resolute-*)
+                suite="resolute"
+                distro="ubuntu-26.04"
+                rest="${tag#resolute-}"
+                ;;
+              *)
+                echo "error: unsupported release tag '${tag}' (expected trixie-* or resolute-*)" >&2
+                exit 1
+                ;;
+            esac
+            case "$rest" in
+              libkrunfw-*) packages="libkrunfw" ;;
+              libkrun-*) packages="libkrun" ;;
+              crun-*) packages="crun" ;;
+              "")
+                echo "error: empty version suffix in tag '${tag}'" >&2
+                exit 1
+                ;;
+              *) packages="all" ;;
+            esac
+            prerelease="false"
+            if printf '%s\n' "$tag" | grep -Eq -- '-(rc|beta|alpha)[0-9.-]*$'; then
+              prerelease="true"
+            fi
+          else
+            is_tag_push="false"
+            distro="${INPUT_DISTRO}"
+            packages="${INPUT_PACKAGES}"
+            prerelease="false"
+            case "$distro" in
+              debian-trixie) suite="trixie" ;;
+              ubuntu-26.04) suite="resolute" ;;
+              *) echo "error: unsupported distro '${distro}'" >&2; exit 1 ;;
+            esac
+          fi
+
+          apt_component="main"
+          if [ "$prerelease" = "true" ]; then
+            apt_component="prerelease"
+          fi
+
+          {
+            echo "suite=${suite}"
+            echo "distro=${distro}"
+            echo "packages=${packages}"
+            echo "prerelease=${prerelease}"
+            echo "apt_component=${apt_component}"
+            echo "is_tag_push=${is_tag_push}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      distro: ${{ needs.meta.outputs.distro }}
+      packages: ${{ needs.meta.outputs.packages }}
+
+  finalize:
+    name: Merge & Checksum Release Artifacts
+    needs: [meta, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download per-arch build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: libkrun-debian-${{ needs.meta.outputs.distro }}-${{ needs.meta.outputs.packages }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd dist
+          debs=(./*.deb)
+          if [ "${#debs[@]}" -eq 0 ]; then
+            echo "error: no .deb files found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${debs[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload merged release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    if: needs.meta.outputs.is_tag_push == 'true'
+    needs: [meta, finalize]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check existing GitHub Release
+        id: release_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "GitHub Release ${GITHUB_REF_NAME} already exists; preserving published release and assets"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release artifacts
+        if: steps.release_check.outputs.exists != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Attest build provenance
+        if: steps.release_check.outputs.exists != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        if: steps.release_check.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          flags=(--repo "${GITHUB_REPOSITORY}" --generate-notes --verify-tag)
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" dist/* "${flags[@]}"
+
+  apt-publish:
+    name: Dispatch Signed APT Repo Publish
+    if: needs.meta.outputs.is_tag_push == 'true'
+    needs: [meta, publish]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: apt-publish
+    permissions:
+      contents: read
+    steps:
+      - name: Verify APT_REPO_DISPATCH_TOKEN secret
+        env:
+          APT_REPO_DISPATCH_TOKEN: ${{ secrets.APT_REPO_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$APT_REPO_DISPATCH_TOKEN" ]; then
+            echo "error: APT_REPO_DISPATCH_TOKEN secret is not configured in the apt-publish environment" >&2
+            exit 1
+          fi
+
+      - name: Dispatch stickler-run/apt-repo
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APT_REPO_DISPATCH_TOKEN: ${{ secrets.APT_REPO_DISPATCH_TOKEN }}
+          SUITE: ${{ needs.meta.outputs.suite }}
+          APT_COMPONENT: ${{ needs.meta.outputs.apt_component }}
+        run: |
+          set -euo pipefail
+          # Read actual published asset names so GitHub's '~'/'+' -> '.' rewrites match.
+          assets_json="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '[.assets[].name | select(endswith(".deb"))]')"
+          if [ "$assets_json" = "[]" ] || [ -z "$assets_json" ]; then
+            echo "error: no .deb assets found on GitHub Release ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          payload="$(jq -nc \
+            --arg repo "${GITHUB_REPOSITORY}" \
+            --arg tag "${GITHUB_REF_NAME}" \
+            --arg suite "${SUITE}" \
+            --arg component "${APT_COMPONENT}" \
+            --argjson assets "${assets_json}" \
+            '{event_type:"publish",client_payload:{repo_id:"libkrun-debian",repo:$repo,tag:$tag,suite:$suite,component:$component,assets:$assets}}')"
+          GH_TOKEN="$APT_REPO_DISPATCH_TOKEN" gh api repos/stickler-run/apt-repo/dispatches --input - <<< "$payload"
