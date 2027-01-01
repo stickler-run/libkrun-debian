@@ -6,32 +6,52 @@ on:
       distro:
         required: true
         type: string
+      packages:
+        required: false
+        default: all
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Build (${{ inputs.distro }}, ${{ inputs.packages }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build packages in container
+        env:
+          DISTRO: ${{ inputs.distro }}
+          PACKAGES: ${{ inputs.packages }}
         run: |
           set -euo pipefail
-          case "${{ inputs.distro }}" in
+          case "$DISTRO" in
             debian-trixie) image=debian:trixie ;;
             ubuntu-26.04) image=ubuntu:26.04 ;;
-            *) echo "unsupported distro: ${{ inputs.distro }}" >&2; exit 1 ;;
+            *) echo "unsupported distro: ${DISTRO}" >&2; exit 1 ;;
           esac
           docker run --rm -v "$PWD:/src" -w /src "$image" \
-            bash /src/.github/scripts/build-in-container.sh "${{ inputs.distro }}"
+            bash /src/.github/scripts/build-in-container.sh "$DISTRO" "$PACKAGES"
 
       - name: Upload packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: libkrun-debian-${{ inputs.distro }}-${{ github.sha }}
+          name: libkrun-debian-${{ inputs.distro }}-${{ inputs.packages }}-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
+          overwrite: true
